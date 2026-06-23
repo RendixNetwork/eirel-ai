@@ -160,17 +160,16 @@ def test_bundle_with_mixed_oracle_sources():
 def test_expected_output_unchanged_alongside_oracle_source():
     """Adding oracle_source to the task model must not affect
     expected_output parsing — it carries the deterministic answer +
-    must_not_claim floor for items that don't need three_oracle
-    enrichment."""
+    required_tool for items that don't need three_oracle enrichment."""
     task = FamilyEvaluationTask.model_validate(
         _task_dict(
             oracle_source="deterministic",
             expected_output={
                 "answer": "Paris",
-                "must_not_claim": ["London", "Berlin"],
+                "required_tool": "web_search",
             },
         ),
     )
     assert task.oracle_source == "deterministic"
     assert task.expected_output["answer"] == "Paris"
-    assert task.expected_output["must_not_claim"] == ["London", "Berlin"]
+    assert task.expected_output["required_tool"] == "web_search"

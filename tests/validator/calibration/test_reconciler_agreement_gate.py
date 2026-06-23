@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-
 import pytest
 
 from validation.validator.calibration.reconciler_agreement import (
@@ -31,14 +29,12 @@ class _ScriptedReconciler:
         *,
         prompt: str,
         groundings: list[OracleGrounding],
-        must_not_claim_floor: Iterable[str] = (),
     ) -> ReconciledOracle:
         if not self._queue:
             raise RuntimeError("scripted reconciler exhausted")
         claims = self._queue.pop(0)
         return ReconciledOracle(
             expected_claims=claims,
-            must_not_claim=list(must_not_claim_floor),
             oracle_status="consensus",
             consensus_claims=claims,
         )

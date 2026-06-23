@@ -184,8 +184,7 @@ def record_composite_knockout(family: str, knockout_factor: str) -> None:
     """Bump the per-knockout counter when composite is zeroed.
 
     ``knockout_factor`` ∈ {``tool_attestation`` /
-    ``hallucination_knockout`` / ``cost_attestation_knockout`` /
-    ``outcome_zero``}.
+    ``cost_attestation_knockout`` / ``outcome_zero``}.
     """
     composite_knockouts_total.labels(
         family=family, knockout_factor=knockout_factor,

@@ -87,9 +87,9 @@ def _reconciled_to_payload(reconciled: "ReconciledOracle") -> dict[str, Any]:
 
     Embedded under ``_reconciled`` in the submitted ``baseline_response``
     so a later pool cycle reconstructs the *exact* reconciled oracle —
-    identical expected_claims/must_not_claim/vendor data — making the
-    cached judging input byte-identical to the first compute (the
-    invariant that keeps scoring batch-independent).
+    identical expected_claims/vendor data — making the cached judging
+    input byte-identical to the first compute (the invariant that keeps
+    scoring batch-independent).
     """
     return {f.name: getattr(reconciled, f.name) for f in _dc_fields(reconciled)}
 
@@ -215,15 +215,12 @@ async def _enrich_task_oracle(
     """
     expected_output = getattr(task_obj, "expected_output", None) or {}
     answer = str(expected_output.get("answer") or "").strip()
-    must_not_claim_floor = list(expected_output.get("must_not_claim") or [])
     oracle_source = getattr(task_obj, "oracle_source", None)
 
     if oracle_source != "three_oracle":
         # Deterministic path. Optionally fetch a single-vendor LLM
         # reference for the pairwise judge.
-        base = ReconciledOracle.from_deterministic(
-            answer=answer, must_not_claim_floor=must_not_claim_floor,
-        )
+        base = ReconciledOracle.from_deterministic(answer=answer)
         if fanout is None or pairwise_vendor not in fanout.vendors:
             return base
         context = OracleContext(
@@ -245,7 +242,6 @@ async def _enrich_task_oracle(
         # build a new instance because ReconciledOracle is frozen.
         return ReconciledOracle(
             expected_claims=base.expected_claims,
-            must_not_claim=base.must_not_claim,
             oracle_status="deterministic",
             disagreement_note=base.disagreement_note,
             consensus_claims=base.consensus_claims,
@@ -264,12 +260,11 @@ async def _enrich_task_oracle(
     if fanout is None or reconciler is None:
         logger.warning(
             "three_oracle task %s but oracle layer not configured; "
-            "falling back to disputed with template floor",
+            "falling back to disputed",
             getattr(task_obj, "task_id", "?"),
         )
         return ReconciledOracle(
             expected_claims=[],
-            must_not_claim=must_not_claim_floor,
             oracle_status="disputed",
             disagreement_note="oracle_layer_not_configured",
         )
@@ -286,7 +281,6 @@ async def _enrich_task_oracle(
     return await reconciler.reconcile(
         prompt=context.prompt,
         groundings=groundings,
-        must_not_claim_floor=must_not_claim_floor,
     )
 
 
@@ -1068,10 +1062,10 @@ async def run_distributed_benchmarks(
         _PAIRWISE_BANNER_LOGGED["done"] = True
 
     # Oracle enrichment layer — runs at task-claim time, produces
-    # ``ReconciledOracle`` per task with ``expected_claims`` +
-    # ``must_not_claim`` for the EvalJudge to score against. Wired
-    # only when the validator has API keys for ≥2 oracles + Chutes
-    # reconciler; otherwise three_oracle items fall back to disputed.
+    # ``ReconciledOracle`` per task with ``expected_claims`` for the
+    # EvalJudge to score against. Wired only when the validator has API
+    # keys for ≥2 oracles + Chutes reconciler; otherwise three_oracle
+    # items fall back to disputed.
     oracle_fanout, reconciler = _build_oracle_layer()
 
     total_claimed = 0
@@ -1267,9 +1261,6 @@ async def run_distributed_benchmarks(
                 )
                 reconciled_for_baseline = ReconciledOracle(
                     expected_claims=[],
-                    must_not_claim=list(
-                        (task_obj.expected_output or {}).get("must_not_claim") or []
-                    ),
                     oracle_status="disputed",
                     disagreement_note=f"enrichment_crashed: {enrich_exc!r}",
                 )
@@ -1496,11 +1487,20 @@ async def run_distributed_benchmarks(
                 expected_output = (
                     getattr(task_obj, "expected_output", {}) or {}
                 )
-                expected_answer = str(expected_output.get("answer") or "").strip()
-                must_not_claim_text = (
-                    "; ".join(str(x) for x in (expected_output.get("must_not_claim") or []))
+                # All ground truth comes from the reconciled oracle —
+                # ``expected_claims`` holds oracle-generated consensus +
+                # majority claims for three_oracle tasks, or the pool's
+                # deterministic grader gold (via ``from_deterministic``)
+                # for deterministic tasks. There is no static
+                # ``expected_output.answer`` / ``must_not_claim`` plumbed
+                # into scoring any more.
+                expected_claims_text = "\n".join(
+                    reconciled_for_task.expected_claims
                 )
-                constraints = must_not_claim_text or None
+                reconciled_answer = (
+                    reconciled_for_task.expected_claims[0]
+                    if reconciled_for_task.expected_claims else ""
+                )
 
                 # Deterministic dimensions
                 miner_response_payload = run.response or {}
@@ -1531,14 +1531,15 @@ async def run_distributed_benchmarks(
                 )
 
                 # Sandbox tasks: simple deterministic exact-match for
-                # computation_correctness when the bundle ships an
-                # ``expected_output.answer``. Substring match against
-                # the candidate response keeps it forgiving for
-                # whitespace / formatting drift.
+                # computation_correctness against the reconciled gold
+                # (``expected_claims[0]`` — the deterministic grader's
+                # pre-baked answer). Substring match against the
+                # candidate response keeps it forgiving for whitespace /
+                # formatting drift.
                 computation_correctness_score: float | None = None
                 if "computation_correctness" in applicable:
-                    if expected_answer:
-                        ans_norm = expected_answer.strip().lower()
+                    if reconciled_answer:
+                        ans_norm = reconciled_answer.strip().lower()
                         cand_norm = (miner_answer or "").strip().lower()
                         computation_correctness_score = (
                             1.0 if ans_norm and ans_norm in cand_norm else 0.0
@@ -1563,13 +1564,17 @@ async def run_distributed_benchmarks(
                         "question": pairwise_prompt,
                         "answers": [miner_answer],
                     }
-                    if constraints:
-                        multi_bundle["constraints"] = constraints
                     try:
                         multi_resp = await asyncio.to_thread(
                             judge_client.judge_multi,
                             bundle=multi_bundle,
-                            expected_answer=expected_answer or None,
+                            # grounded_correctness anchors on the
+                            # oracle-generated expected_claims, not a
+                            # static answer. ``None`` only when the
+                            # oracle produced no claims (e.g. disputed),
+                            # in which case the rubric falls back to
+                            # the candidate's own citations.
+                            expected_answer=expected_claims_text or None,
                             candidate_citations=citations_list,
                             applicable_metrics=outer_dims,
                         )
@@ -1609,23 +1614,16 @@ async def run_distributed_benchmarks(
 
                 # ── EvalJudge + composite (the new ranking signal) ─────
                 # Use the cached reconciled-oracle output (expected
-                # claims + must_not_claim) as the judge's reference.
-                # For three_oracle tasks: validator-side reconciler
-                # produced the expected_claims at task-claim time; for
-                # deterministic tasks: from_deterministic wrapped the
-                # pool's pre-baked answer.
+                # claims) as the judge's reference. For three_oracle
+                # tasks: validator-side reconciler produced the
+                # expected_claims at task-claim time; for deterministic
+                # tasks: from_deterministic wrapped the pool's pre-baked
+                # answer.
                 #
                 # The composite multiplicatively combines outcome
                 # (correct/partial/wrong/...) × tool_attestation ×
-                # efficiency × hallucination_knockout ×
-                # cost_attestation_knockout. final_task_score is the
-                # composite, replacing the legacy weighted-sum.
-                expected_claims_text = "\n".join(
-                    reconciled_for_task.expected_claims
-                )
-                must_not_claim_for_judge = list(
-                    reconciled_for_task.must_not_claim
-                )
+                # efficiency × cost_attestation_knockout. final_task_score
+                # is the composite, replacing the legacy weighted-sum.
                 eval_required_tool = (
                     str(expected_output.get("required_tool") or "").strip()
                     or None
@@ -1642,10 +1640,6 @@ async def run_distributed_benchmarks(
                     "question": judge_prompt,
                     "answers": [miner_answer],
                 }
-                if must_not_claim_for_judge:
-                    eval_bundle["constraints"] = "; ".join(
-                        must_not_claim_for_judge
-                    )
 
                 eval_outcome_str: str = "wrong"
                 eval_failure_mode: str | None = None
@@ -1655,8 +1649,7 @@ async def run_distributed_benchmarks(
                     eval_resp = await asyncio.to_thread(
                         judge_client.judge_eval,
                         bundle=eval_bundle,
-                        expected_answer=expected_claims_text or expected_answer or "(no expected answer)",
-                        must_not_claim=must_not_claim_for_judge,
+                        expected_answer=expected_claims_text or "(no expected answer)",
                         required_tool=eval_required_tool,
                         oracle_source=oracle_source_for_judge,
                     )
@@ -1696,7 +1689,6 @@ async def run_distributed_benchmarks(
                         outcome=eval_outcome_str,
                         failure_mode=eval_failure_mode,
                         candidate_response=miner_answer,
-                        must_not_claim=must_not_claim_for_judge,
                         required_tool=eval_required_tool,
                         ledger_tools=ledger_tools,
                         latency_ms=int(max(0.0, miner_latency) * 1000),

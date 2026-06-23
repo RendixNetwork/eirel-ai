@@ -61,11 +61,10 @@ async def test_deterministic_path_wraps_pool_answer():
     """``oracle_source=deterministic`` (or unset) builds a
     ReconciledOracle from the task's pre-baked expected_output —
     no LLM calls, no fanout, no reconciler needed."""
-    task = _task(answer="4", must_not_claim=["five"])
+    task = _task(answer="4")
     rec = await _enrich_task_oracle(task, fanout=None, reconciler=None)
     assert rec.oracle_status == "deterministic"
     assert rec.expected_claims == ["4"]
-    assert rec.must_not_claim == ["five"]
 
 
 async def test_unset_oracle_source_treated_as_deterministic():
@@ -78,11 +77,10 @@ async def test_three_oracle_without_layer_falls_back_to_disputed():
     """Operator forgot to configure oracle creds — three_oracle items
     surface as ``disputed`` with the template floor preserved instead
     of crashing the run."""
-    task = _task(oracle_source="three_oracle", must_not_claim=["never X"])
+    task = _task(oracle_source="three_oracle")
     rec = await _enrich_task_oracle(task, fanout=None, reconciler=None)
     assert rec.oracle_status == "disputed"
     assert rec.expected_claims == []
-    assert rec.must_not_claim == ["never X"]
     assert rec.disagreement_note == "oracle_layer_not_configured"
 
 
@@ -101,21 +99,19 @@ async def test_three_oracle_with_mocked_layer_runs_fanout_and_reconciler():
             ]
 
     class _StubReconciler:
-        async def reconcile(self, *, prompt, groundings, must_not_claim_floor):
+        async def reconcile(self, *, prompt, groundings):
             return ReconciledOracle(
                 expected_claims=["Paris is the capital"],
-                must_not_claim=list(must_not_claim_floor),
                 oracle_status="consensus",
                 consensus_claims=["Paris is the capital"],
             )
 
-    task = _task(oracle_source="three_oracle", must_not_claim=["never London"])
+    task = _task(oracle_source="three_oracle")
     rec = await _enrich_task_oracle(
         task, fanout=_StubFanout(), reconciler=_StubReconciler(),
     )
     assert rec.oracle_status == "consensus"
     assert rec.expected_claims == ["Paris is the capital"]
-    assert rec.must_not_claim == ["never London"]
 
 
 async def test_three_oracle_passes_web_search_flag_to_context():
@@ -137,10 +133,9 @@ async def test_three_oracle_passes_web_search_flag_to_context():
             ]
 
     class _PassThroughReconciler:
-        async def reconcile(self, *, prompt, groundings, must_not_claim_floor):
+        async def reconcile(self, *, prompt, groundings):
             return ReconciledOracle(
                 expected_claims=["x"],
-                must_not_claim=list(must_not_claim_floor),
                 oracle_status="consensus",
             )
 

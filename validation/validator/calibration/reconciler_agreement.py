@@ -42,7 +42,6 @@ class _ReconcilerLike(Protocol):
         *,
         prompt: str,
         groundings: list[OracleGrounding],
-        must_not_claim_floor: Iterable[str] = (),
     ) -> ReconciledOracle: ...
 
 
@@ -58,12 +57,6 @@ class ReconcilerAgreementFixture:
     prompt: str
     groundings: list[OracleGrounding]
     golden_claims: list[str]
-    must_not_claim_floor: list[str] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        # Hack: dataclass with default mutable list — convert None → [].
-        if self.must_not_claim_floor is None:
-            object.__setattr__(self, "must_not_claim_floor", [])
 
 
 def claim_set_jaccard(a: Iterable[str], b: Iterable[str]) -> float:
@@ -115,7 +108,6 @@ async def measure_reconciler_agreement(
             reconciled = await reconciler.reconcile(
                 prompt=fixture.prompt,
                 groundings=fixture.groundings,
-                must_not_claim_floor=fixture.must_not_claim_floor,
             )
             agreement = claim_set_jaccard(
                 reconciled.expected_claims, fixture.golden_claims,

@@ -98,7 +98,6 @@ class JudgeServiceClient:
         *,
         bundle: dict[str, Any],
         expected_answer: str,
-        must_not_claim: list[str] | None = None,
         required_tool: str | None = None,
         oracle_source: str = "deterministic",
     ) -> dict[str, Any]:
@@ -106,10 +105,10 @@ class JudgeServiceClient:
 
         The validator engine builds ``bundle`` (a JudgeInputBundle dict
         with task-shape fields + candidate response in ``answers[0]``)
-        and passes per-call extras alongside. ``expected_answer`` +
-        ``must_not_claim`` come from the validator's per-task in-memory
-        cache populated by the oracle/reconciler enrichment phase (or
-        from ``task.expected_output`` for ``deterministic`` items).
+        and passes per-call extras alongside. ``expected_answer`` comes
+        from the validator's per-task in-memory cache populated by the
+        oracle/reconciler enrichment phase (or from the deterministic
+        grader gold for ``deterministic`` items).
 
         ``oracle_source`` ∈ {``three_oracle``, ``deterministic``}
         signals which outcomes the judge is allowed to return —
@@ -121,7 +120,6 @@ class JudgeServiceClient:
         body: dict[str, Any] = {
             "bundle": bundle,
             "expected_answer": expected_answer,
-            "must_not_claim": list(must_not_claim or []),
             "required_tool": required_tool,
             "oracle_source": oracle_source,
         }
@@ -190,7 +188,6 @@ class JudgeServiceClient:
         outcome: str,
         failure_mode: str | None = None,
         candidate_response: str = "",
-        must_not_claim: list[str] | None = None,
         required_tool: str | None = None,
         ledger_tools: list[str] | None = None,
         latency_ms: int = 0,
@@ -214,7 +211,6 @@ class JudgeServiceClient:
             "outcome": outcome,
             "failure_mode": failure_mode,
             "candidate_response": candidate_response,
-            "must_not_claim": list(must_not_claim or []),
             "required_tool": required_tool,
             "ledger_tools": list(ledger_tools or []),
             "latency_ms": int(max(0, latency_ms)),

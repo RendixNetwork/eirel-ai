@@ -112,14 +112,12 @@ def test_migration_alters_preexisting_db_and_is_idempotent():
 def test_reconciled_payload_round_trips():
     original = ReconciledOracle(
         expected_claims=["a", "b"],
-        must_not_claim=["x"],
         oracle_status="consensus",
         vendor_costs={"openai": 0.0021},
         vendor_citations={"openai": ["http://e.g/1"]},
     )
     restored = _reconciled_from_payload(_reconciled_to_payload(original))
     assert restored.expected_claims == ["a", "b"]
-    assert restored.must_not_claim == ["x"]
     assert restored.oracle_status == "consensus"
     assert restored.vendor_costs == {"openai": 0.0021}
 

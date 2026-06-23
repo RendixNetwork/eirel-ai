@@ -106,14 +106,14 @@ def test_upsert_carries_failure_mode_and_knockouts(tmp_path):
         eval_failure_mode="wrong_fact",
         eval_guidance="check the date",
         composite_score=0.0,
-        eval_knockout_reasons=["hallucination_knockout=0"],
+        eval_knockout_reasons=["grounded_correctness_below_floor: 0.30 < 0.60"],
     )
 
     with db.sessionmaker() as session:
         row = session.query(EvalFeedback).one()
         assert row.outcome == "wrong"
         assert row.failure_mode == "wrong_fact"
-        assert row.knockout_reasons_json == ["hallucination_knockout=0"]
+        assert row.knockout_reasons_json == ["grounded_correctness_below_floor: 0.30 < 0.60"]
 
 
 def test_upsert_idempotent_on_run_miner_task_key(tmp_path):
