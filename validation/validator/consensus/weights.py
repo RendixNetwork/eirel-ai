@@ -78,10 +78,16 @@ async def compute_consensus(
     margin: float = 0.05,
     quorum_fraction: float = 0.5,
     per_peer_timeout: float = 8.0,
+    commitments: dict[str, str] | None = None,
+    require_commitment: bool = False,
 ) -> ConsensusResult:
     """Gather verified validator reports, stake-weighted-median them, and pick the
     winner under the dethrone margin. Returns ``weights_by_hotkey={winner: 1.0}``
-    when quorum is met, else an empty map (caller holds / burns)."""
+    when quorum is met, else an empty map (caller holds / burns).
+
+    ``commitments`` (hotkey → on-chain committed payload) with
+    ``require_commitment`` rejects peers whose gossiped scores don't match their
+    on-chain commitment for this run (anti-equivocation)."""
     validators = discover_validators(metagraph, min_stake=min_stake)
     total_stake = sum(v.stake for v in validators)
 
@@ -93,6 +99,8 @@ async def compute_consensus(
         run_id=run_id,
         family_id=family_id,
         per_peer_timeout=per_peer_timeout,
+        commitments=commitments,
+        require_commitment=require_commitment,
     )
     part = participating_stake(reports)
     quorum_met = total_stake > 0.0 and part >= quorum_fraction * total_stake

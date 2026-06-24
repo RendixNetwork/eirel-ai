@@ -12,9 +12,11 @@ peer's scores to count:
      another validator's name.
 
 The signed canonical message also pins ``run_id``/``family_id``, so a report
-can't be replayed across runs. (Equivocation — serving different scores to
-different peers within a run — is out of scope for this layer; an on-chain
-commitment of the score-map hash closes that, and is the planned next hardening.)
+can't be replayed across runs. **Equivocation** — serving different scores to
+different peers within a run — is caught by an optional third check
+(``require_commitment``): the report's scores must hash to the peer's on-chain
+commitment for this run (commitment.py). A validator can match at most one
+on-chain commitment per run, so a second, conflicting score map is rejected.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import json
 from typing import Any
 
 from validation.validator.consensus.aggregate import ValidatorReport
+from validation.validator.consensus.commitment import verify_scores_against_commitment
 from validation.validator.consensus.discovery import ValidatorInfo
 
 _SCORES_PATH = "/v1/consensus/scores"
@@ -106,9 +109,15 @@ async def fetch_peer(
     run_id: str,
     family_id: str,
     timeout: float = 8.0,
+    committed_payload: str | None = None,
+    require_commitment: bool = False,
 ) -> ValidatorReport | None:
     """Fetch + fully validate one peer's report. Any failure returns ``None`` so
-    the peer is silently dropped from the round (liveness handled by quorum)."""
+    the peer is silently dropped from the round (liveness handled by quorum).
+
+    When ``require_commitment`` is set, the report's scores must also hash to the
+    peer's on-chain ``committed_payload`` for this run (anti-equivocation) — a
+    mismatch or missing commitment drops the peer."""
     if not vinfo.servable:
         return None
     url = vinfo.endpoint() + consensus_scores_path(run_id)
@@ -128,6 +137,12 @@ async def fetch_peer(
         return None
     if not verify_report(report):
         return None
+    if require_commitment:
+        scores = {str(k): float(v) for k, v in (report.get("scores") or {}).items()}
+        if not verify_scores_against_commitment(
+            run_id=run_id, family_id=family_id, scores=scores, committed_payload=committed_payload,
+        ):
+            return None  # equivocated / uncommitted scores → drop
     return report_to_validator_report(report, stake=vinfo.stake)
 
 
@@ -140,11 +155,18 @@ async def collect_reports(
     run_id: str,
     family_id: str,
     per_peer_timeout: float = 8.0,
+    commitments: dict[str, str] | None = None,
+    require_commitment: bool = False,
 ) -> list[ValidatorReport]:
     """This validator's own report (from local scores, no network) + every
     peer's verified report. Stake for each comes from the metagraph snapshot in
-    ``validators`` — so a peer can report scores but not its own weight."""
+    ``validators`` — so a peer can report scores but not its own weight.
+
+    ``commitments`` maps hotkey → on-chain committed payload; with
+    ``require_commitment`` it enforces that each peer's scores match its
+    commitment (anti-equivocation). Self is never commitment-checked."""
     stake_of = {v.hotkey: v.stake for v in validators}
+    commitments = commitments or {}
     reports: list[ValidatorReport] = []
 
     if self_scores:
@@ -160,7 +182,11 @@ async def collect_reports(
     if peers:
         fetched = await asyncio.gather(
             *(
-                fetch_peer(client, v, run_id=run_id, family_id=family_id, timeout=per_peer_timeout)
+                fetch_peer(
+                    client, v, run_id=run_id, family_id=family_id, timeout=per_peer_timeout,
+                    committed_payload=commitments.get(v.hotkey),
+                    require_commitment=require_commitment,
+                )
                 for v in peers
             ),
             return_exceptions=True,

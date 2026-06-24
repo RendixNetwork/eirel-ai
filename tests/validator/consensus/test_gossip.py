@@ -146,3 +146,56 @@ def test_collect_reports_self_plus_peers(keypair):
     assert by_hk[keypair.ss58_address].scores == {"m1": 0.9, "m2": 0.1}  # self from local
     assert by_hk[peer_kp.ss58_address].stake == 3000.0       # peer stake from metagraph
     assert by_hk[peer_kp.ss58_address].scores == {"m1": 0.6, "m2": 0.4}  # peer from gossip
+
+
+# ── anti-equivocation: scores must match the peer's on-chain commitment ───────
+
+def test_fetch_peer_rejects_equivocation_when_commitment_required(keypair):
+    from validation.validator.consensus.commitment import build_commitment_payload
+    # Peer COMMITTED scores {m1: 0.7} but SERVES {m1: 0.99} (validly signed) →
+    # with enforcement on, the mismatch vs its on-chain commitment drops it.
+    served = _signed(keypair, scores={"m1": 0.99})
+    committed = build_commitment_payload(run_id="run-9", family_id="general_chat", scores={"m1": 0.7})
+    vinfo = ValidatorInfo(keypair.ss58_address, 3, 5000.0, "10.0.0.2", 8010)
+    client = _Client(_Resp(200, served))
+    # rejected under enforcement
+    assert asyncio.run(fetch_peer(
+        client, vinfo, run_id="run-9", family_id="general_chat",
+        committed_payload=committed, require_commitment=True,
+    )) is None
+    # but accepted when enforcement is off (rollout) — signature still valid
+    out = asyncio.run(fetch_peer(
+        _Client(_Resp(200, served)), vinfo, run_id="run-9", family_id="general_chat",
+        committed_payload=committed, require_commitment=False,
+    ))
+    assert isinstance(out, ValidatorReport)
+
+
+def test_fetch_peer_accepts_when_scores_match_commitment(keypair):
+    from validation.validator.consensus.commitment import build_commitment_payload
+    served = _signed(keypair, scores={"m1": 0.7})
+    committed = build_commitment_payload(run_id="run-9", family_id="general_chat", scores={"m1": 0.7})
+    vinfo = ValidatorInfo(keypair.ss58_address, 3, 5000.0, "10.0.0.2", 8010)
+    out = asyncio.run(fetch_peer(
+        _Client(_Resp(200, served)), vinfo, run_id="run-9", family_id="general_chat",
+        committed_payload=committed, require_commitment=True,
+    ))
+    assert isinstance(out, ValidatorReport) and out.scores == {"m1": 0.7}
+
+
+def test_collect_reports_drops_uncommitted_peer_under_enforcement(keypair):
+    # Peer has NO on-chain commitment → dropped under enforcement; self survives.
+    peer_kp = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    validators = [
+        ValidatorInfo(keypair.ss58_address, 0, 7000.0, "0.0.0.0", 0),     # self
+        ValidatorInfo(peer_kp.ss58_address, 1, 3000.0, "10.0.0.9", 8010),  # peer (uncommitted)
+    ]
+    client = _Client(_Resp(200, _signed(peer_kp, scores={"m1": 0.6})))
+    reports = asyncio.run(collect_reports(
+        client=client, validators=validators,
+        self_hotkey=keypair.ss58_address, self_scores={"m1": 0.9},
+        run_id="run-9", family_id="general_chat",
+        commitments={},  # no commitments known
+        require_commitment=True,
+    ))
+    assert [r.hotkey for r in reports] == [keypair.ss58_address]  # only self

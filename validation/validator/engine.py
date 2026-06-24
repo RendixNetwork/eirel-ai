@@ -706,6 +706,14 @@ _CONSENSUS_MIN_STAKE = float(os.getenv("EIREL_CONSENSUS_MIN_STAKE", "1000"))
 _CONSENSUS_MARGIN = float(os.getenv("EIREL_CONSENSUS_DOMINANCE_MARGIN", "0.05"))
 _CONSENSUS_QUORUM = float(os.getenv("EIREL_CONSENSUS_QUORUM_FRACTION", "0.5"))
 _CONSENSUS_PEER_TIMEOUT = float(os.getenv("EIREL_CONSENSUS_PEER_TIMEOUT_S", "8.0"))
+# Anti-equivocation: commit H(score map) on-chain per run (default on in
+# shadow/decentralized — builds the auditable trail), and optionally REJECT
+# peers whose gossiped scores don't match their on-chain commitment. Enforcement
+# defaults off so it can be flipped on once validators are committing (same
+# rollout philosophy as owner→shadow→decentralized).
+_COMMIT_SCORES = os.getenv("EIREL_COMMIT_SCORES", "true").strip().lower() not in ("0", "false", "no")
+_REQUIRE_COMMITMENT = os.getenv("EIREL_CONSENSUS_REQUIRE_COMMITMENT", "false").strip().lower() in ("1", "true", "yes")
+_COMMITTED_RUNS: set[str] = set()  # run_ids this process has already committed
 
 # Decentralized EXECUTION mode (orthogonal to _WEIGHT_MODE):
 #   owner — invoke miners through the owner-api proxy (current behavior)
@@ -759,7 +767,38 @@ def _get_run_controller(signer):
     return _LOCAL_RUN_CONTROLLER
 
 
-async def _consensus_weights_for_current_run(metagraph: Any, signer: Any):
+def _commit_and_fetch_commitments(
+    *, subtensor: Any, wallet: Any, netuid: int, run_id: str, family_id: str,
+    local_scores: dict[str, float],
+) -> dict[str, str]:
+    """Publish this validator's score-hash commitment on-chain (once per run) and
+    return ``{hotkey: committed_payload}`` for all validators. Best-effort: any
+    chain error logs and returns whatever commitments could be read (or {})."""
+    from validation.validator.consensus.commitment import (
+        commit_score_hash, fetch_all_commitments,
+    )
+    if _COMMIT_SCORES and subtensor is not None and wallet is not None and run_id not in _COMMITTED_RUNS:
+        try:
+            commit_score_hash(
+                subtensor, wallet, netuid=netuid, run_id=run_id,
+                family_id=family_id, scores=local_scores,
+            )
+            _COMMITTED_RUNS.add(run_id)
+            logger.info("consensus: committed score hash on-chain for run=%s", run_id)
+        except Exception as exc:  # noqa: BLE001 — commit is best-effort
+            logger.warning("consensus: on-chain score commit failed run=%s: %s", run_id, exc)
+    if subtensor is None:
+        return {}
+    try:
+        return fetch_all_commitments(subtensor, netuid=netuid)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("consensus: reading commitments failed: %s", exc)
+        return {}
+
+
+async def _consensus_weights_for_current_run(
+    metagraph: Any, signer: Any, *, subtensor: Any = None, wallet: Any = None, netuid: int = 0,
+):
     """Gather verified validator score maps over the metagraph snapshot and
     return the stake-weighted-median consensus result, or ``None`` if this
     validator hasn't scored a run yet. Pure read of ``metagraph`` + the local
@@ -774,6 +813,12 @@ async def _consensus_weights_for_current_run(metagraph: Any, signer: Any):
     local_scores = STORE.score_map(run_id, family_id)
     if not local_scores:
         return None
+    # Commit our score hash on-chain + read everyone's commitments (anti-
+    # equivocation). Best-effort; never blocks consensus.
+    commitments = _commit_and_fetch_commitments(
+        subtensor=subtensor, wallet=wallet, netuid=netuid,
+        run_id=run_id, family_id=family_id, local_scores=local_scores,
+    )
     try:
         async with httpx.AsyncClient() as client:
             return await compute_consensus(
@@ -787,6 +832,8 @@ async def _consensus_weights_for_current_run(metagraph: Any, signer: Any):
                 margin=_CONSENSUS_MARGIN,
                 quorum_fraction=_CONSENSUS_QUORUM,
                 per_peer_timeout=_CONSENSUS_PEER_TIMEOUT,
+                commitments=commitments,
+                require_commitment=_REQUIRE_COMMITMENT,
             )
     except Exception as exc:  # noqa: BLE001 — consensus failure must not skip the window
         logger.warning("consensus: computation failed (%s)", exc)
@@ -929,7 +976,9 @@ async def run_weight_setting_loop() -> None:
             # mode it replaces the owner pick and the owner endpoint leaves the
             # weight path entirely.
             if _WEIGHT_MODE in ("shadow", "decentralized"):
-                consensus = await _consensus_weights_for_current_run(metagraph, signer)
+                consensus = await _consensus_weights_for_current_run(
+                    metagraph, signer, subtensor=subtensor, wallet=wallet, netuid=netuid,
+                )
                 if consensus is not None:
                     logger.info("consensus: %s", consensus.summary())
                     owner_winner = (
