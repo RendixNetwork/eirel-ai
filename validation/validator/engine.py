@@ -13,6 +13,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 from shared.common.bittensor_signing import load_signer
+from shared.common.job_attribution import build_cost_tag, job_request_headers
 from shared.common.security import sha256_hex
 from eirel.groups import ensure_active_family_id
 from shared.core.evaluation_models import MinerBenchmarkTarget
@@ -285,7 +286,7 @@ async def _enrich_task_oracle(
 
 
 async def _fetch_ledger_tools(
-    job_id: str, *, owner_url: str, signer,
+    job_id: str, *, owner_url: str, signer, extra_headers: dict[str, str] | None = None,
 ) -> list[str]:
     """Fetch tool names invoked under ``job_id`` from the orchestrator
     ledger. Returns the deduped list in arrival order.
@@ -293,22 +294,22 @@ async def _fetch_ledger_tools(
     Authenticates with the validator's hotkey signature — the owner-api
     gates ``/v1/internal/eval/job_ledger`` on ``validator_dependency``,
     so any registered active validator can read the ledger for any job
-    they're scoring. Missing job_id → empty list. Network errors also
-    return [] (fail-safe: composite's tool_attestation factor will be 0
+    they're scoring. In decentralized-exec mode the caller passes
+    ``extra_headers`` (a bearer token) and ``owner_url`` of the validator's
+    OWN local ledger sink instead. Missing job_id → empty list. Network errors
+    also return [] (fail-safe: composite's tool_attestation factor will be 0
     for required_tool tasks if the ledger is unreachable).
     """
     if not job_id:
         return []
     path = f"/v1/internal/eval/job_ledger?job_id={job_id}"
     url = f"{owner_url}{path}"
+    headers = extra_headers if extra_headers is not None else _signed_headers(
+        signer=signer, method="GET", path=path, body=b"",
+    )
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(
-                url,
-                headers=_signed_headers(
-                    signer=signer, method="GET", path=path, body=b"",
-                ),
-            )
+            resp = await client.get(url, headers=headers)
         if resp.status_code != 200:
             logger.warning(
                 "ledger fetch returned %d for job_id=%s: %s",
@@ -329,6 +330,30 @@ async def _fetch_ledger_tools(
             seen.add(name)
             tool_names.append(name)
     return tool_names
+
+
+async def _fetch_local_proxy_cost(job_id: str) -> dict[str, Any]:
+    """Decentralized-exec cost lookup against THIS validator's own provider-proxy
+    (mirrors owner-api's ``_fetch_proxy_cost``). In local mode the owner no longer
+    injects ``proxy_cost_usd`` into the stream, so the validator reads its own
+    proxy ledger. Fail-soft: any error → zero cost (cost is a low-weight factor)."""
+    if not job_id:
+        return {"llm_cost_usd": 0.0, "tool_cost_usd": 0.0, "absent": True}
+    url = f"{_LOCAL_PROVIDER_PROXY_URL}/v1/jobs/{job_id}/cost"
+    headers = (
+        {"Authorization": f"Bearer {_LOCAL_PROVIDER_PROXY_TOKEN}"}
+        if _LOCAL_PROVIDER_PROXY_TOKEN else {}
+    )
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 404:
+                return {"llm_cost_usd": 0.0, "tool_cost_usd": 0.0, "absent": True}
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("local proxy_cost lookup failed for job=%s: %s", job_id, exc)
+        return {"llm_cost_usd": 0.0, "tool_cost_usd": 0.0, "absent": True}
 
 
 def _hydrate_agent_inputs(task_payload: dict[str, Any]) -> dict[str, Any]:
@@ -681,6 +706,35 @@ _CONSENSUS_MIN_STAKE = float(os.getenv("EIREL_CONSENSUS_MIN_STAKE", "1000"))
 _CONSENSUS_MARGIN = float(os.getenv("EIREL_CONSENSUS_DOMINANCE_MARGIN", "0.05"))
 _CONSENSUS_QUORUM = float(os.getenv("EIREL_CONSENSUS_QUORUM_FRACTION", "0.5"))
 _CONSENSUS_PEER_TIMEOUT = float(os.getenv("EIREL_CONSENSUS_PEER_TIMEOUT_S", "8.0"))
+
+# Decentralized EXECUTION mode (orthogonal to _WEIGHT_MODE):
+#   owner — invoke miners through the owner-api proxy (current behavior)
+#   local — deploy + run miners on THIS validator's own cluster, measuring
+#           response/latency/cost/tool-use first-hand (no owner in the data path)
+_EXEC_MODE = os.getenv("EIREL_EXEC_MODE", "owner").strip().lower()
+# Validator's own job-token signing key (it both mints the per-job token at
+# invocation and verifies it in its own provider-proxy/tool services).
+_TOOL_JOB_SIGNING_KEY = os.getenv("EIREL_TOOL_JOB_SIGNING_KEY", "")
+_LOCAL_LEDGER_URL = os.getenv("EIREL_LOCAL_LEDGER_URL", "").rstrip("/")
+_LOCAL_LEDGER_TOKEN = (os.getenv("EIREL_LOCAL_LEDGER_TOKEN") or _TOOL_JOB_SIGNING_KEY or "")
+_LOCAL_PROVIDER_PROXY_URL = os.getenv("EIREL_LOCAL_PROVIDER_PROXY_URL", "http://provider-proxy:8092").rstrip("/")
+_LOCAL_PROVIDER_PROXY_TOKEN = os.getenv("EIREL_LOCAL_PROVIDER_PROXY_TOKEN", "")
+
+_LOCAL_RUN_CONTROLLER = None
+
+
+def _local_exec_enabled() -> bool:
+    return _EXEC_MODE == "local"
+
+
+def _get_run_controller(signer):
+    """Process-singleton LocalRunController, built lazily so ``owner`` mode never
+    imports kubernetes or touches the cluster."""
+    global _LOCAL_RUN_CONTROLLER
+    if _LOCAL_RUN_CONTROLLER is None:
+        from validation.validator.local_exec.runtime_controller import build_local_run_controller
+        _LOCAL_RUN_CONTROLLER = build_local_run_controller(signer)
+    return _LOCAL_RUN_CONTROLLER
 
 
 async def _consensus_weights_for_current_run(metagraph: Any, signer: Any):
@@ -1165,6 +1219,7 @@ async def run_distributed_benchmarks(
     total_submitted = 0
     total_failed = 0
     total_baseline_failed = 0
+    _booted_run_ids: set[str] = set()  # local-exec runs deployed this invocation
     _benchmark_started_at = time.perf_counter()
     _metrics.benchmark_runs_started_total.labels(family=family_id).inc()
     _benchmark_outcome = "success"
@@ -1181,13 +1236,31 @@ async def run_distributed_benchmarks(
     )
 
     async def _invoke_one_miner(
-        miner: dict[str, Any], task_obj: Any, task_id: str,
+        miner: dict[str, Any], task_obj: Any, task_id: str, local_run=None,
     ) -> tuple[str, BenchmarkTaskRun]:
+        if _local_exec_enabled():
+            # Decentralized exec: invoke the locally-deployed pod directly and
+            # stamp the job id + per-job token so the validator's own
+            # provider-proxy/tools attribute and authorize the spend.
+            endpoint = local_run.endpoint_for(miner["hotkey"]) if local_run else None
+            if not endpoint:
+                reason = (local_run.failed.get(miner["hotkey"]) if local_run else None) or "local_runtime_unavailable"
+                return miner["hotkey"], BenchmarkTaskRun(
+                    task_id=task_id, family_id=family_id,
+                    prompt=task_obj.prompt, expected_output=task_obj.expected_output,
+                    response={}, status="failed", error=reason, metadata={},
+                )
+            deployment_id = local_run.deployment_id_for(miner["hotkey"]) or miner["hotkey"]
+            cost_tag = build_cost_tag(deployment_id, task_id=task_id)
+            auth_headers = job_request_headers(cost_tag=cost_tag, signing_key=_TOOL_JOB_SIGNING_KEY)
+        else:
+            endpoint = miner["endpoint"]
+            auth_headers = miner.get("auth_headers", {})
         miner_target = MinerBenchmarkTarget(
             hotkey=miner["hotkey"],
-            endpoint=miner["endpoint"],
+            endpoint=endpoint,
             stake=0,
-            metadata={"auth_headers": miner.get("auth_headers", {})},
+            metadata={"auth_headers": auth_headers},
         )
         try:
             run = await _invoke_task(
@@ -1210,6 +1283,25 @@ async def run_distributed_benchmarks(
         miners = task_claim.get("miners") or []
         if not miners:
             return "ok"  # nothing to evaluate
+
+        # Decentralized exec: lazily deploy (roster ∩ claimed miners) into this
+        # validator's own cluster on the first task of the run. ensure_run is
+        # memoized, so only the first task pays the boot cost. On failure we run
+        # with local_run=None → every miner scores as error (same as owner-mode
+        # never-ready), never silently falling back to the owner proxy.
+        local_run = None
+        if _local_exec_enabled():
+            _run_id_for_exec = str(task_claim.get("_run_id") or "")
+            try:
+                local_run = await _get_run_controller(signer).ensure_run(
+                    run_id=_run_id_for_exec,
+                    family_id=family_id,
+                    owner_url=owner_url,
+                    wanted_hotkeys={str(m["hotkey"]) for m in miners},
+                )
+                _booted_run_ids.add(_run_id_for_exec)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("local-exec ensure_run failed run=%s: %s", _run_id_for_exec, exc)
         task_started_at = time.perf_counter()
 
         class _TaskProxy:
@@ -1301,7 +1393,7 @@ async def run_distributed_benchmarks(
             )
 
         miner_tasks = [
-            asyncio.create_task(_invoke_one_miner(m, task_obj, task_id)) for m in miners
+            asyncio.create_task(_invoke_one_miner(m, task_obj, task_id, local_run)) for m in miners
         ]
 
         try:
@@ -1484,6 +1576,15 @@ async def run_distributed_benchmarks(
             # the submit endpoint for storage.
             response_meta = (run.response or {}).get("metadata") or {}
             proxy_cost_usd = float(response_meta.get("proxy_cost_usd") or 0.0)
+            # Decentralized exec: the owner didn't inject cost into the stream —
+            # read it from THIS validator's own provider-proxy ledger, keyed on
+            # the same job tag the validator stamped at invocation.
+            _local_cost_tag = ""
+            if _local_exec_enabled():
+                _dep = (local_run.deployment_id_for(miner_hotkey) if local_run else None) or miner_hotkey
+                _local_cost_tag = build_cost_tag(_dep, task_id=task_id)
+                _local_cost = await _fetch_local_proxy_cost(_local_cost_tag)
+                proxy_cost_usd = float(_local_cost.get("llm_cost_usd") or 0.0)
             if run.status != "completed":
                 return {
                     "miner_hotkey": miner_hotkey,
@@ -1768,12 +1869,26 @@ async def run_distributed_benchmarks(
                 # miner can set that to another miner's tag to inherit
                 # their attested tool calls. Absent tag → empty ledger
                 # (fail closed) rather than trusting a miner value.
-                miner_job_id = str(response_meta.get("proxy_cost_tag") or "")
-                ledger_tools = await _fetch_ledger_tools(
-                    miner_job_id,
-                    owner_url=owner_url,
-                    signer=signer,
-                )
+                if _local_exec_enabled():
+                    # Local sink: key on the tag the validator itself stamped
+                    # (never a miner echo); auth with the local bearer token.
+                    miner_job_id = _local_cost_tag
+                    ledger_tools = await _fetch_ledger_tools(
+                        miner_job_id,
+                        owner_url=_LOCAL_LEDGER_URL,
+                        signer=signer,
+                        extra_headers=(
+                            {"Authorization": f"Bearer {_LOCAL_LEDGER_TOKEN}"}
+                            if _LOCAL_LEDGER_TOKEN else {}
+                        ),
+                    )
+                else:
+                    miner_job_id = str(response_meta.get("proxy_cost_tag") or "")
+                    ledger_tools = await _fetch_ledger_tools(
+                        miner_job_id,
+                        owner_url=owner_url,
+                        signer=signer,
+                    )
 
                 composite_resp: dict[str, Any] = {}
                 try:
@@ -2131,6 +2246,15 @@ async def run_distributed_benchmarks(
                     total_failed += 1
     finally:
         judge_client.close()
+        # Decentralized exec: tear down the pods this validator booted for the
+        # run(s) it just drained, so we don't leak miner pods between cycles.
+        if _local_exec_enabled() and _booted_run_ids:
+            controller = _get_run_controller(signer)
+            for _rid in _booted_run_ids:
+                try:
+                    await controller.teardown_run(_rid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("local-exec teardown failed run=%s: %s", _rid, exc)
 
     if total_claimed > 0 and (total_failed + total_baseline_failed) == total_claimed:
         _benchmark_outcome = "failed"

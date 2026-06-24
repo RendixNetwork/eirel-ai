@@ -15,7 +15,9 @@ from typing import Any
 import os
 import uvicorn
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-from fastapi import FastAPI
+from dataclasses import dataclass
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 logging.basicConfig(
@@ -48,6 +50,7 @@ from control_plane.owner_api.routers import (
     internal,
     internal_eval,
     checkpoints,
+    roster,
 )
 from shared.common.request_context import RequestIdMiddleware
 from shared.common.security import create_replay_protector
@@ -255,6 +258,40 @@ async def _claim_expiry_sweeper_loop(app: FastAPI) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Ledger-only role (validator-local tool-call attestation sink)
+# ---------------------------------------------------------------------------
+
+# Resolved once at import so router registration (module scope) can gate on it.
+_OWNER_API_ROLE = os.getenv("EIREL_OWNER_API_ROLE", "full").strip().lower()
+_LEDGER_ROLE = _OWNER_API_ROLE == "ledger"
+
+
+@dataclass
+class _LedgerServices:
+    """Minimal ``app.state.services`` stand-in for the ledger role — the only
+    attributes the tool-call ledger + eval-feedback handlers touch are ``db``
+    and ``settings``. Avoids constructing the full ManagedOwnerServices (runtime
+    manager, scheduler, fee verifier) which a validator must not run."""
+
+    db: Database
+    settings: object
+
+
+async def _ledger_read_auth(request: Request) -> str:
+    """Read-auth for the ledger role. The validator reads its OWN local sink, so
+    instead of the metagraph ``validator_dependency`` (which needs chain access)
+    we accept a shared bearer token. When no token is configured (dev), allow."""
+    expected = (os.getenv("EIREL_LOCAL_LEDGER_TOKEN") or os.getenv("EIREL_TOOL_LEDGER_TOKEN") or "").strip()
+    if not expected:
+        return "local-ledger"
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    if token != expected:
+        raise HTTPException(status_code=401, detail="invalid local ledger token")
+    return "local-ledger"
+
+
+# ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
@@ -262,6 +299,21 @@ async def _claim_expiry_sweeper_loop(app: FastAPI) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    if settings.owner_api_role == "ledger":
+        # Stripped startup: just the DB (small local store — SQLite ok). No
+        # runtime manager, no scheduler loops, no chain. create_all() gives the
+        # current schema directly, so the heavy production migration set is
+        # skipped.
+        db = Database(settings.database_url)
+        db.create_all()
+        app.state.services = _LedgerServices(db=db, settings=settings)
+        logger.info(
+            "owner-api LEDGER role: tool-call attestation sink only (db=%s)",
+            settings.database_url,
+        )
+        yield
+        db.engine.dispose()
+        return
     db = Database(settings.database_url)
     db.create_all()
     run_migrations(db.engine)
@@ -457,24 +509,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(health.router)
-app.include_router(submissions.router)
-app.include_router(deployments.router)
-app.include_router(runs.router)
-app.include_router(scoring.router)
-app.include_router(evaluation_tasks.router)
-app.include_router(serving.router)
-app.include_router(workflows.router)
-app.include_router(operator.router)
-app.include_router(runtime.router)
-app.include_router(validators.router)
-app.include_router(internal.router)
-app.include_router(internal_eval.router)
-app.include_router(checkpoints.router)
-app.include_router(dashboard.router)
+if _LEDGER_ROLE:
+    # Validator-local sink: only the tool-call attestation ledger + a trivial
+    # healthz. Read-auth is the local bearer token, not the metagraph dependency.
+    from control_plane.owner_api.dependencies import validator_dependency
 
-from control_plane.owner_api.routers import admin as admin_router
-app.include_router(admin_router.router)
+    @app.get("/healthz")
+    async def _ledger_healthz() -> dict[str, str]:
+        return {"status": "ok", "role": "ledger"}
+
+    app.include_router(internal_eval.router)
+    app.dependency_overrides[validator_dependency] = _ledger_read_auth
+else:
+    app.include_router(health.router)
+    app.include_router(submissions.router)
+    app.include_router(deployments.router)
+    app.include_router(runs.router)
+    app.include_router(scoring.router)
+    app.include_router(evaluation_tasks.router)
+    app.include_router(serving.router)
+    app.include_router(workflows.router)
+    app.include_router(operator.router)
+    app.include_router(runtime.router)
+    app.include_router(validators.router)
+    app.include_router(internal.router)
+    app.include_router(internal_eval.router)
+    app.include_router(checkpoints.router)
+    app.include_router(roster.router)
+    app.include_router(dashboard.router)
+
+    from control_plane.owner_api.routers import admin as admin_router
+    app.include_router(admin_router.router)
 
 
 def main() -> None:

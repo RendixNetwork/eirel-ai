@@ -119,6 +119,13 @@ class Settings:
     launch_mode: str = field(
         default_factory=lambda: os.getenv("LAUNCH_MODE", "development")
     )
+    # owner-api process role. "full" (default) = the complete owner-api.
+    # "ledger" = a stripped tool-call attestation sink a decentralized-exec
+    # validator runs locally (only health + /v1/internal/eval/* against a small
+    # local store; no runtime manager / scheduler / background loops).
+    owner_api_role: str = field(
+        default_factory=lambda: os.getenv("EIREL_OWNER_API_ROLE", "full").strip().lower()
+    )
     use_redis_pool: bool = field(
         default_factory=lambda: _bool_env("USE_REDIS_POOL", False)
     )

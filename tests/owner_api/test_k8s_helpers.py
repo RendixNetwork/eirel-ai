@@ -256,11 +256,61 @@ def test_manifest_emits_network_policy_when_emit_network_policy_true():
     ingress_from = np["spec"]["ingress"][0]["from"]
     assert ingress_from[0]["namespaceSelector"] == {"matchLabels": {"name": "eirel-system"}}
     assert ingress_from[1]["namespaceSelector"] == {"matchLabels": {"name": "eirel-control-plane"}}
-    egress_dns = np["spec"]["egress"][1]
-    assert egress_dns["ports"] == [{"port": 53, "protocol": "UDP"}]
+    # DNS egress must be present (found by content — rule ordering may change
+    # as tool-service egress rules are added).
+    dns_rules = [r for r in np["spec"]["egress"] if r.get("ports") == [{"port": 53, "protocol": "UDP"}]]
+    assert len(dns_rules) == 1
 
 
 # -- _build_network_policy (k8s backend) -----------
+
+
+def test_build_network_policy_pure_pod_allows_tool_services():
+    """Pure-pod egress (no host_ip) must reach the provider-proxy AND every tool
+    service in the system namespace — otherwise retrieval/sandbox tasks break
+    because miners can't reach web_search/url_fetch/rag/sandbox."""
+    np = _build_network_policy(
+        name="miner-abc",
+        submission_id="abc",
+        system_namespace="eirel-system",
+        control_plane_namespace="eirel-control-plane",
+        port=8080,
+    )
+
+    def _allowed(app_label):
+        for rule in np["spec"]["egress"]:
+            for peer in rule.get("to", []) or []:
+                if (peer.get("podSelector") or {}).get("matchLabels", {}).get("app") == app_label:
+                    ns = (peer.get("namespaceSelector") or {}).get("matchLabels", {}).get("name")
+                    return ns, [p["port"] for p in rule["ports"]]
+        return None
+
+    assert _allowed("provider-proxy") == ("eirel-system", [8092])
+    assert _allowed("web-search-tool-service") == ("eirel-system", [8085])
+    assert _allowed("url-fetch-tool-service") == ("eirel-system", [8087])
+    assert _allowed("rag-tool-service") == ("eirel-system", [8088])
+    assert _allowed("sandbox-tool-service") == ("eirel-system", [8091])
+
+
+def test_build_network_policy_host_ip_branch_unchanged():
+    """When host_ip is set, egress is the host-NAT ipBlock branch (no in-cluster
+    pod selectors) — the tool-service pod rules belong only to the pure-pod path."""
+    np = _build_network_policy(
+        name="miner-abc",
+        submission_id="abc",
+        system_namespace="eirel-system",
+        port=8080,
+        host_ip="10.1.2.3",
+    )
+    ip_rules = [
+        r for r in np["spec"]["egress"]
+        if any((peer.get("ipBlock") or {}).get("cidr") == "10.1.2.3/32" for peer in r.get("to", []))
+    ]
+    assert len(ip_rules) == 1
+    # No in-cluster tool-service podSelector rules in the host_ip branch.
+    for rule in np["spec"]["egress"]:
+        for peer in rule.get("to", []) or []:
+            assert (peer.get("podSelector") or {}).get("matchLabels", {}).get("app") != "web-search-tool-service"
 
 
 def test_build_network_policy_includes_system_and_control_plane_namespaces():
