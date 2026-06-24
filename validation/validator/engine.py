@@ -722,6 +722,13 @@ _LOCAL_PROVIDER_PROXY_TOKEN = os.getenv("EIREL_LOCAL_PROVIDER_PROXY_TOKEN", "")
 
 _LOCAL_RUN_CONTROLLER = None
 
+# Running shadow-mode divergence (consensus winner vs owner pick) across runs —
+# the quantitative gate for flipping EIREL_WEIGHT_MODE to decentralized.
+from validation.validator.consensus.divergence import DivergenceTracker
+_SHADOW_DIVERGENCE = DivergenceTracker(
+    window=int(os.getenv("EIREL_SHADOW_DIVERGENCE_WINDOW", "50"))
+)
+
 
 def _local_exec_enabled() -> bool:
     return _EXEC_MODE == "local"
@@ -915,6 +922,15 @@ async def run_weight_setting_loop() -> None:
                         if weights_by_hotkey else None
                     )
                     if _WEIGHT_MODE == "shadow":
+                        # Accumulate winner-agreement across runs so the operator
+                        # has a quantitative gate for flipping to decentralized,
+                        # not just a per-cycle diverged/agreed line.
+                        _SHADOW_DIVERGENCE.record(
+                            run_id=str(consensus.run_id or ""),
+                            local_winner=consensus.winner,
+                            owner_winner=owner_winner,
+                            local_scores=consensus.consensus_scores,
+                        )
                         if consensus.winner != owner_winner:
                             logger.warning(
                                 "weight-setting SHADOW DIVERGENCE: consensus=%s owner=%s "
@@ -922,6 +938,7 @@ async def run_weight_setting_loop() -> None:
                                 "once divergence is acceptably low)",
                                 consensus.winner, owner_winner,
                             )
+                        logger.info("weight-setting shadow %s", _SHADOW_DIVERGENCE.summary())
                     elif consensus.quorum_met and consensus.weights_by_hotkey:
                         weights_by_hotkey = consensus.weights_by_hotkey
                         current_run_id = consensus.run_id
