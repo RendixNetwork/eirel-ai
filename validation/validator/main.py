@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import UTC, datetime
 
 import uvicorn
 from contextlib import asynccontextmanager
@@ -13,6 +14,9 @@ from pydantic import BaseModel, Field
 
 from validation.validator.engine import run_distributed_benchmarks, run_validator_loop, run_weight_setting_loop
 from validation.validator import metrics as _metrics
+from validation.validator.consensus.gossip import sign_scores
+from validation.validator.consensus.score_store import STORE
+from shared.common.bittensor_signing import load_signer
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +87,42 @@ async def metrics() -> Response:
     return Response(
         content=stub + generate_latest(_metrics.registry),
         media_type=CONTENT_TYPE_LATEST,
+    )
+
+
+_SIGNER = None
+
+
+def _signer():
+    """Cached validator signer — loaded once, reused for every signed payload."""
+    global _SIGNER
+    if _SIGNER is None:
+        _SIGNER = load_signer(
+            mnemonic=os.getenv("EIREL_VALIDATOR_MNEMONIC") or None,
+            wallet_name=os.getenv("EIREL_VALIDATOR_WALLET_NAME") or None,
+            hotkey_name=os.getenv("EIREL_VALIDATOR_HOTKEY_NAME") or None,
+            wallet_path=os.getenv("EIREL_VALIDATOR_WALLET_PATH") or None,
+        )
+    return _SIGNER
+
+
+@app.get("/v1/consensus/scores/{run_id}")
+async def consensus_scores(run_id: str, family_id: str | None = None) -> dict:
+    """Serve THIS validator's per-miner score map for ``run_id``, signed by its
+    hotkey. Peers fetch this to aggregate; the signature + the on-chain axon
+    identity are what let them trust it. Empty scores are returned (signed)
+    when this validator hasn't scored the run — peers simply weight it nothing.
+    """
+    fam = family_id
+    if fam is None:
+        fam = next((f for rid, f in STORE.runs() if rid == run_id), None)
+        fam = fam or os.getenv("EIREL_FAMILY_ID", "general_chat")
+    return sign_scores(
+        _signer().keypair,
+        run_id=run_id,
+        family_id=fam,
+        scores=STORE.score_map(run_id, fam),
+        timestamp=datetime.now(UTC).isoformat(),
     )
 
 

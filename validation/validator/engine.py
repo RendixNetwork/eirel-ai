@@ -669,6 +669,53 @@ _WEIGHT_SET_INTERVAL_BLOCKS = int(os.getenv("EIREL_WEIGHT_SET_INTERVAL_BLOCKS", 
 _WEIGHT_SET_INTERVAL_SECONDS = _WEIGHT_SET_INTERVAL_BLOCKS * 12
 _MIN_STAKE_TO_SET_WEIGHTS = int(os.getenv("EIREL_MIN_STAKE_TO_SET_WEIGHTS", "5000"))
 
+# Decentralized weight-setting mode (the migration switch):
+#   owner         — copy the owner-api /v1/weights pick (current behavior)
+#   shadow        — ALSO compute the consensus winner from gossiped validator
+#                   scores and LOG the divergence, but still set the owner pick
+#                   (zero-risk Phase-1 measurement of inter-validator agreement)
+#   decentralized — set the stake-weighted-median consensus winner; the owner
+#                   endpoint is out of the weight path entirely
+_WEIGHT_MODE = os.getenv("EIREL_WEIGHT_MODE", "owner").strip().lower()
+_CONSENSUS_MIN_STAKE = float(os.getenv("EIREL_CONSENSUS_MIN_STAKE", "1000"))
+_CONSENSUS_MARGIN = float(os.getenv("EIREL_CONSENSUS_DOMINANCE_MARGIN", "0.05"))
+_CONSENSUS_QUORUM = float(os.getenv("EIREL_CONSENSUS_QUORUM_FRACTION", "0.5"))
+_CONSENSUS_PEER_TIMEOUT = float(os.getenv("EIREL_CONSENSUS_PEER_TIMEOUT_S", "8.0"))
+
+
+async def _consensus_weights_for_current_run(metagraph: Any, signer: Any):
+    """Gather verified validator score maps over the metagraph snapshot and
+    return the stake-weighted-median consensus result, or ``None`` if this
+    validator hasn't scored a run yet. Pure read of ``metagraph`` + the local
+    score store + peer gossip; never raises into the weight loop."""
+    from validation.validator.consensus.score_store import STORE
+    from validation.validator.consensus.weights import compute_consensus
+
+    run = STORE.busiest_run()
+    if run is None:
+        return None
+    run_id, family_id = run
+    local_scores = STORE.score_map(run_id, family_id)
+    if not local_scores:
+        return None
+    try:
+        async with httpx.AsyncClient() as client:
+            return await compute_consensus(
+                metagraph=metagraph,
+                http_client=client,
+                self_hotkey=signer.hotkey,
+                run_id=run_id,
+                family_id=family_id,
+                local_scores=local_scores,
+                min_stake=_CONSENSUS_MIN_STAKE,
+                margin=_CONSENSUS_MARGIN,
+                quorum_fraction=_CONSENSUS_QUORUM,
+                per_peer_timeout=_CONSENSUS_PEER_TIMEOUT,
+            )
+    except Exception as exc:  # noqa: BLE001 — consensus failure must not skip the window
+        logger.warning("consensus: computation failed (%s)", exc)
+        return None
+
 
 async def run_weight_setting_loop() -> None:
     """Background loop: poll owner-api for weights, set on-chain every cycle.
@@ -798,6 +845,52 @@ async def run_weight_setting_loop() -> None:
                 await asyncio.sleep(_WEIGHT_SET_INTERVAL_SECONDS)
                 continue
             uid_by_hotkey = {str(hk): uid for uid, hk in enumerate(metagraph.hotkeys)}
+
+            # ── Decentralized weight-setting (shadow / decentralized modes) ───
+            # Compute the stake-weighted-median consensus winner from gossiped
+            # validator score maps over THIS metagraph snapshot. In shadow mode
+            # we only log how it diverges from the owner pick; in decentralized
+            # mode it replaces the owner pick and the owner endpoint leaves the
+            # weight path entirely.
+            if _WEIGHT_MODE in ("shadow", "decentralized"):
+                consensus = await _consensus_weights_for_current_run(metagraph, signer)
+                if consensus is not None:
+                    logger.info("consensus: %s", consensus.summary())
+                    owner_winner = (
+                        max(weights_by_hotkey, key=weights_by_hotkey.get)
+                        if weights_by_hotkey else None
+                    )
+                    if _WEIGHT_MODE == "shadow":
+                        if consensus.winner != owner_winner:
+                            logger.warning(
+                                "weight-setting SHADOW DIVERGENCE: consensus=%s owner=%s "
+                                "(setting owner pick — flip EIREL_WEIGHT_MODE=decentralized "
+                                "once divergence is acceptably low)",
+                                consensus.winner, owner_winner,
+                            )
+                    elif consensus.quorum_met and consensus.weights_by_hotkey:
+                        weights_by_hotkey = consensus.weights_by_hotkey
+                        current_run_id = consensus.run_id
+                    elif consensus.incumbent:
+                        # Partition / insufficient quorum: hold the on-chain
+                        # incumbent rather than fall back to the owner — a missed
+                        # round must never re-centralize the pick.
+                        weights_by_hotkey = {consensus.incumbent: 1.0}
+                        current_run_id = consensus.run_id
+                        logger.warning(
+                            "weight-setting: no consensus quorum — holding incumbent %s",
+                            consensus.incumbent,
+                        )
+                    else:
+                        weights_by_hotkey = {}  # nobody to hold → burn to UID 0
+                        logger.warning(
+                            "weight-setting: no consensus quorum and no incumbent — burning",
+                        )
+                elif _WEIGHT_MODE == "decentralized":
+                    logger.info(
+                        "weight-setting: no local scores for consensus yet — burning to UID 0",
+                    )
+                    weights_by_hotkey = {}
 
             # 3. Build UID weight vector
             uid_weights: dict[int, float] = {}
@@ -1890,6 +1983,16 @@ async def run_distributed_benchmarks(
 
         judge_results = await asyncio.gather(*[_judge_miner(r) for r in resolved_runs])
 
+        # Retain our own per-miner scores locally so this validator can gossip
+        # and stake-weighted-median-aggregate them for DECENTRALIZED weight
+        # setting — otherwise the owner-api is the only place these scores ever
+        # land. Best-effort: never let score capture break evaluation/submission.
+        try:
+            from validation.validator.consensus.score_store import STORE
+            STORE.record(str(task_claim.get("_run_id") or ""), family_id, judge_results)
+        except Exception:  # noqa: BLE001 — capture is advisory, not load-bearing
+            pass
+
         # Verdict tally — one-line summary so an operator scrolling the
         # validator log can see "task X scored 2/3 matches" at a glance,
         # without having to query the DB.
@@ -2005,6 +2108,13 @@ async def run_distributed_benchmarks(
             tasks = claim_data.get("tasks", [])
             if not tasks:
                 break
+
+            # Tag each task with the claim's run_id so the per-task evaluator
+            # files its local scores under the right run for consensus.
+            claimed_run_id = str(claim_data.get("run_id") or run_id or "")
+            for _t in tasks:
+                if isinstance(_t, dict):
+                    _t.setdefault("_run_id", claimed_run_id)
 
             total_claimed += len(tasks)
 
