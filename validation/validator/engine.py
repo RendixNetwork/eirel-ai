@@ -733,10 +733,12 @@ _LOCAL_PROVIDER_PROXY_TOKEN = os.getenv("EIREL_LOCAL_PROVIDER_PROXY_TOKEN", "")
 _LOCAL_RUN_CONTROLLER = None
 
 # Running shadow-mode divergence (consensus winner vs owner pick) across runs —
-# the quantitative gate for flipping EIREL_WEIGHT_MODE to decentralized.
-from validation.validator.consensus.divergence import DivergenceTracker
-_SHADOW_DIVERGENCE = DivergenceTracker(
-    window=int(os.getenv("EIREL_SHADOW_DIVERGENCE_WINDOW", "50"))
+# the quantitative gate for flipping EIREL_WEIGHT_MODE to decentralized. Shared
+# singleton: the weight loop records + persists, the /v1/consensus/divergence
+# endpoint signs + serves the same tracker.
+from validation.validator.consensus.divergence import (
+    TRACKER as _SHADOW_DIVERGENCE,
+    divergence_path as _divergence_path,
 )
 
 
@@ -1019,7 +1021,16 @@ async def run_weight_setting_loop() -> None:
                             local_winner=consensus.winner,
                             owner_winner=owner_winner,
                             local_scores=consensus.consensus_scores,
+                            # Owner per-miner weights (≥2 entries → rank ρ
+                            # populates; sparse/WTA → stays n/a, no overclaim).
+                            owner_scores=weights_by_hotkey,
                         )
+                        # Persist so the gate window is a durable history, not
+                        # reset on restart (best-effort).
+                        try:
+                            _SHADOW_DIVERGENCE.persist(_divergence_path())
+                        except Exception:  # noqa: BLE001
+                            pass
                         if consensus.winner != owner_winner:
                             logger.warning(
                                 "weight-setting SHADOW DIVERGENCE: consensus=%s owner=%s "

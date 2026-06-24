@@ -16,6 +16,7 @@ from validation.validator.engine import run_distributed_benchmarks, run_validato
 from validation.validator import metrics as _metrics
 from validation.validator.consensus.gossip import sign_scores
 from validation.validator.consensus.archive import ARCHIVE
+from validation.validator.consensus.divergence import TRACKER, divergence_path, sign_divergence
 from validation.validator.consensus.score_store import STORE, store_path
 from shared.common.bittensor_signing import load_signer
 
@@ -64,6 +65,12 @@ async def _lifespan(app: FastAPI):
         STORE.load(store_path())
     except Exception:  # noqa: BLE001 — best-effort
         logger.warning("could not load persisted score store", exc_info=True)
+    # Restore the shadow-mode divergence history so the gate window is a durable
+    # record across restarts (and the endpoint reflects it immediately).
+    try:
+        TRACKER.load(divergence_path())
+    except Exception:  # noqa: BLE001 — best-effort
+        logger.warning("could not load persisted divergence tracker", exc_info=True)
     tasks: list[asyncio.Task] = []
     if _AUTO_LOOP_ENABLED:
         logger.info("validator auto-loop enabled — starting evaluation + weight-setting loops")
@@ -137,6 +144,20 @@ async def consensus_scores(run_id: str, family_id: str | None = None) -> dict:
         run_id=run_id,
         family_id=fam,
         scores=STORE.score_map(run_id, fam),
+        timestamp=datetime.now(UTC).isoformat(),
+    )
+
+
+@app.get("/v1/consensus/divergence")
+async def consensus_divergence() -> dict:
+    """THIS validator's hotkey-signed shadow-mode divergence summary — the
+    provable gate evidence (running winner-agreement + rank correlation, plus
+    the per-run records behind it) a peer/auditor checks before the network
+    flips EIREL_WEIGHT_MODE to decentralized."""
+    return sign_divergence(
+        _signer().keypair,
+        TRACKER,
+        weight_mode=os.getenv("EIREL_WEIGHT_MODE", "owner"),
         timestamp=datetime.now(UTC).isoformat(),
     )
 

@@ -19,7 +19,11 @@ tracker and logs its summary each cycle.
 """
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 
 def top1_agreement(local_winner: str | None, owner_winner: str | None) -> bool:
@@ -153,3 +157,131 @@ class DivergenceTracker:
             f"divergence over {self.n_runs()} run(s): "
             f"winner_agreement={rate_s} mean_rank_rho={rho_s}"
         )
+
+    def ordered_records(self) -> list[DivergenceRecord]:
+        return [self._records[rid] for rid in self._order if rid in self._records]
+
+    # ── durability: survive restarts so the gate window is a real history ─────
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "window": self.window,
+            "order": list(self._order),
+            "records": {
+                rid: {
+                    "run_id": r.run_id, "local_winner": r.local_winner,
+                    "owner_winner": r.owner_winner, "agreed": r.agreed,
+                    "rank_correlation": r.rank_correlation,
+                }
+                for rid, r in self._records.items()
+            },
+        }
+
+    def load_dict(self, data: dict[str, Any]) -> None:
+        self.window = int(data.get("window", self.window))
+        self._records = {
+            str(rid): DivergenceRecord(
+                run_id=str(r.get("run_id") or rid),
+                local_winner=r.get("local_winner"),
+                owner_winner=r.get("owner_winner"),
+                agreed=bool(r.get("agreed")),
+                rank_correlation=r.get("rank_correlation"),
+            )
+            for rid, r in (data.get("records") or {}).items()
+        }
+        order = data.get("order") or list(self._records.keys())
+        self._order = [str(x) for x in order if str(x) in self._records]
+
+    def persist(self, path: str | os.PathLike[str]) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(path).with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.to_dict()), encoding="utf-8")
+        tmp.replace(path)  # atomic swap
+
+    def load(self, path: str | os.PathLike[str]) -> None:
+        p = Path(path)
+        if not p.exists():
+            return
+        try:
+            self.load_dict(json.loads(p.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            return
+
+
+def divergence_path() -> str:
+    explicit = os.getenv("EIREL_DIVERGENCE_PATH")
+    if explicit:
+        return explicit
+    return str(Path(os.getenv("EIREL_DATA_DIR", ".eirel")) / "shadow-divergence.json")
+
+
+def _signing_bytes(body: dict[str, Any]) -> bytes:
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def divergence_summary_body(
+    tracker: DivergenceTracker, *, validator_hotkey: str, weight_mode: str, timestamp: str
+) -> dict[str, Any]:
+    """The summary payload that gets signed — running stats + the per-run records
+    behind them, so a verifier can both check the signature and recompute the
+    aggregate from the records."""
+    return {
+        "validator_hotkey": str(validator_hotkey),
+        "weight_mode": str(weight_mode),
+        "window": tracker.window,
+        "n_runs": tracker.n_runs(),
+        "winner_agreement": tracker.agreement_rate(),
+        "mean_rank_rho": tracker.mean_rank_correlation(),
+        "records": [
+            {
+                "run_id": r.run_id, "local_winner": r.local_winner,
+                "owner_winner": r.owner_winner, "agreed": r.agreed,
+                "rank_correlation": r.rank_correlation,
+            }
+            for r in tracker.ordered_records()
+        ],
+        "timestamp": str(timestamp),
+    }
+
+
+def sign_divergence(
+    keypair: Any, tracker: DivergenceTracker, *, weight_mode: str, timestamp: str
+) -> dict[str, Any]:
+    """Hotkey-signed divergence summary — the tamper-evident gate evidence a peer
+    or auditor fetches to confirm a validator's shadow-mode agreement before the
+    network flips to decentralized."""
+    body = divergence_summary_body(
+        tracker, validator_hotkey=keypair.ss58_address, weight_mode=weight_mode, timestamp=timestamp,
+    )
+    signature = keypair.sign(_signing_bytes(body))
+    return {"summary": body, "validator_hotkey": keypair.ss58_address, "signature": "0x" + signature.hex()}
+
+
+def verify_divergence(signed: dict[str, Any], *, expected_hotkey: str | None = None) -> bool:
+    """True iff the signature is valid for ``validator_hotkey`` over the summary.
+    Lazy ``bittensor`` import keeps this module cheap to import in tests."""
+    try:
+        body = signed["summary"]
+        hotkey = str(signed["validator_hotkey"])
+        sig_hex = str(signed["signature"])
+    except (KeyError, TypeError):
+        return False
+    if not isinstance(body, dict) or body.get("validator_hotkey") != hotkey:
+        return False
+    if expected_hotkey is not None and hotkey != str(expected_hotkey):
+        return False
+    try:
+        signature = bytes.fromhex(sig_hex[2:] if sig_hex.startswith("0x") else sig_hex)
+    except ValueError:
+        return False
+    try:
+        import bittensor as bt
+
+        return bool(bt.Keypair(ss58_address=hotkey).verify(_signing_bytes(body), signature))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# Process-local singleton: the weight loop records + persists into it, the
+# /v1/consensus/divergence endpoint signs + serves it.
+TRACKER = DivergenceTracker(window=int(os.getenv("EIREL_SHADOW_DIVERGENCE_WINDOW", "50")))
