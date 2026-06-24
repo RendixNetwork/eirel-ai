@@ -1,0 +1,15 @@
+# Durable store for the ledger-sink's SQLite attestation DB, so a pod restart
+# mid-run doesn't zero the tool-call ledger (which would fail-close attestation
+# to empty for in-flight tasks). Uses the cluster default StorageClass
+# (k3s ships local-path). 1Gi is ample for tool-call rows.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ledger-data
+  namespace: eirel-system
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

@@ -96,8 +96,9 @@ spec:
           env:
             - name: EIREL_OWNER_API_ROLE
               value: "ledger"
-            # SQLite on an emptyDir — a pod restart mid-run zeroes attestation
-            # (fail-closed), which is acceptable; swap to a PVC for durability.
+            # SQLite on a PVC (pvc.yaml) so the attestation ledger survives a
+            # pod restart mid-run. (Replace the claim with an emptyDir if your
+            # cluster has no default StorageClass — loss fail-closes attestation.)
             - name: DATABASE_URL
               value: "sqlite+aiosqlite:////data/ledger.db"
           ports:
@@ -112,7 +113,8 @@ spec:
               mountPath: /data
       volumes:
         - name: ledger-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: ledger-data
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -53,8 +53,10 @@ kubectl apply -k .
   forwards a per-job HMAC token it can't forge.
 - The validator pays all eval LLM/tool spend; `EIREL_RUN_BUDGET_USD` (proxy)
   caps per-miner-run LLM cost.
-- `ledger-sink` uses SQLite on an `emptyDir`; a restart mid-run zeroes attestation
-  (fail-closed). Swap to a PVC if you want durability across restarts.
+- `ledger-sink` uses SQLite on a **PVC** (`pvc.yaml`, default StorageClass — k3s
+  ships local-path) so the attestation ledger survives a pod restart mid-run. If
+  your cluster has no default StorageClass, swap the volume back to an `emptyDir`
+  (loss fail-closes attestation to empty, which is conservative).
 - Residual owner trust after this: *who competes* + *what tasks* (both committed
   in the owner-signed roster / hash-pinned archives). That's the commit-reveal
   frontier, not this stack.

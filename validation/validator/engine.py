@@ -1734,9 +1734,13 @@ async def run_distributed_benchmarks(
                         miner_latency_seconds=miner_latency,
                         mode_budget_seconds=latency_budget,
                         proxy_cost_usd=proxy_cost_usd,
-                        cost_budget_usd=None,  # per-task cost cap not
-                                                # yet wired; latency leg
-                                                # alone is informative.
+                        # cost_budget_usd=None → the cost ramp is skipped; only
+                        # the latency leg scores. DO NOT wire a cost budget here
+                        # without normalizing under EIREL_EXEC_MODE=local: each
+                        # validator pays its own provider prices, so a raw
+                        # proxy_cost_usd/budget ratio would inject per-validator
+                        # price variance into the stake-weighted-median consensus.
+                        cost_budget_usd=None,
                     )
                     if "latency_cost" in applicable else None
                 )
@@ -1922,6 +1926,12 @@ async def run_distributed_benchmarks(
                             int(latency_budget * 1000)
                             if latency_budget else None
                         ),
+                        # cost_budget/floor=None → the eiretes composite gets
+                        # cost_usd but no threshold, so cost can't knockout
+                        # (cost is display-only). DO NOT wire either under
+                        # EIREL_EXEC_MODE=local without per-validator cost
+                        # normalization — raw dollars vary by each validator's
+                        # provider prices and would pollute the median.
                         cost_budget_usd=None,
                         cost_floor_usd=None,
                         # Outer-dimension gates: ``grounded`` ≥ 0.60,
