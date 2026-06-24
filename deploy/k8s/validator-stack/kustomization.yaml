@@ -1,0 +1,12 @@
+# Validator-local execution stack (EIREL_EXEC_MODE=local).
+# secret.yaml is intentionally NOT listed — create it from secret.example.yaml
+# out-of-band (it holds the validator's generated tokens + provider keys).
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - services.yaml
+  - deployments.yaml
+
+images:
+  - name: rendixnetwork/eirel-ai
+    newTag: latest

@@ -1,0 +1,18 @@
+# Non-secret config shared by the validator-local stack (envFrom on every pod).
+# Secrets (signing keys, provider API keys, REDIS_URL) live in the Secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: validator-stack-config
+  namespace: eirel-system
+data:
+  # provider-proxy
+  EIREL_RUN_BUDGET_USD: "30.0"
+  EIREL_PROVIDER_CHUTES_BASE_URL: "https://llm.chutes.ai/v1/chat/completions"
+  EIREL_PROVIDER_PROXY_ALLOW_MOCK: "false"
+  # tool services → validator-local attestation sink (closes the loop locally)
+  OWNER_API_URL: "http://ledger-sink.eirel-system.svc.cluster.local:8000"
+  EIREL_WEB_SEARCH_TOOL_BACKEND: "catalog"
+  EIREL_WEB_SEARCH_TOOL_DEFAULT_MAX_REQUESTS: "10000"
+  EIREL_RAG_EMBEDDING_BASE_URL: "https://api.openai.com/v1"
+  EIREL_RAG_EMBEDDING_MODEL: "text-embedding-3-small"

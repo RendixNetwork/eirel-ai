@@ -1,0 +1,271 @@
+# Validator-local stack (EIREL_EXEC_MODE=local), all in the eirel-system
+# namespace so the miner NetworkPolicy pure-pod egress branch
+# (namespaceSelector {name: eirel-system} + podSelector {app: ...}) routes
+# miner pods to the provider-proxy and the four tool services.
+#
+# image tag is pinned by the kustomization (images: transformer).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: eirel-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7
+          args: ["redis-server", "--requirepass", "$(REDIS_PASSWORD)"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: validator-stack-secrets
+                  key: REDIS_PASSWORD
+          ports:
+            - containerPort: 6379
+              name: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: provider-proxy
+  namespace: eirel-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: provider-proxy
+  template:
+    metadata:
+      labels:
+        app: provider-proxy
+    spec:
+      containers:
+        - name: provider-proxy
+          image: rendixnetwork/eirel-ai:latest
+          command: ["eirel-provider-proxy"]
+          envFrom:
+            - configMapRef:
+                name: validator-stack-config
+            - secretRef:
+                name: validator-stack-secrets
+          ports:
+            - containerPort: 8092
+              name: http
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8092 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8092 }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+---
+# owner-api in ledger-only role — the validator-local tool-call attestation sink.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-sink
+  namespace: eirel-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ledger-sink
+  template:
+    metadata:
+      labels:
+        app: ledger-sink
+    spec:
+      containers:
+        - name: ledger-sink
+          image: rendixnetwork/eirel-ai:latest
+          command: ["owner-api"]
+          envFrom:
+            - secretRef:
+                name: validator-stack-secrets
+          env:
+            - name: EIREL_OWNER_API_ROLE
+              value: "ledger"
+            # SQLite on an emptyDir — a pod restart mid-run zeroes attestation
+            # (fail-closed), which is acceptable; swap to a PVC for durability.
+            - name: DATABASE_URL
+              value: "sqlite+aiosqlite:////data/ledger.db"
+          ports:
+            - containerPort: 8000
+              name: http
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: ledger-data
+              mountPath: /data
+      volumes:
+        - name: ledger-data
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-search-tool-service
+  namespace: eirel-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web-search-tool-service
+  template:
+    metadata:
+      labels:
+        app: web-search-tool-service
+    spec:
+      containers:
+        - name: web-search-tool-service
+          image: rendixnetwork/eirel-ai:latest
+          command: ["web-search-tool-service"]
+          envFrom:
+            - configMapRef:
+                name: validator-stack-config
+            - secretRef:
+                name: validator-stack-secrets
+          ports:
+            - containerPort: 8085
+              name: http
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8085 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: url-fetch-tool-service
+  namespace: eirel-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: url-fetch-tool-service
+  template:
+    metadata:
+      labels:
+        app: url-fetch-tool-service
+    spec:
+      containers:
+        - name: url-fetch-tool-service
+          image: rendixnetwork/eirel-ai:latest
+          command: ["url-fetch-tool-service"]
+          envFrom:
+            - configMapRef:
+                name: validator-stack-config
+            - secretRef:
+                name: validator-stack-secrets
+          env:
+            - name: EIREL_URL_FETCH_PORT
+              value: "8087"
+          ports:
+            - containerPort: 8087
+              name: http
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8087 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-tool-service
+  namespace: eirel-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rag-tool-service
+  template:
+    metadata:
+      labels:
+        app: rag-tool-service
+    spec:
+      containers:
+        - name: rag-tool-service
+          image: rendixnetwork/eirel-ai:latest
+          command: ["rag-tool-service"]
+          envFrom:
+            - configMapRef:
+                name: validator-stack-config
+            - secretRef:
+                name: validator-stack-secrets
+          env:
+            - name: EIREL_RAG_TOOL_PORT
+              value: "8088"
+          ports:
+            - containerPort: 8088
+              name: http
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8088 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-tool-service
+  namespace: eirel-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sandbox-tool-service
+  template:
+    metadata:
+      labels:
+        app: sandbox-tool-service
+    spec:
+      containers:
+        - name: sandbox-tool-service
+          image: rendixnetwork/eirel-ai:latest
+          command: ["sandbox-tool-service"]
+          envFrom:
+            - configMapRef:
+                name: validator-stack-config
+            - secretRef:
+                name: validator-stack-secrets
+          env:
+            - name: EIREL_SANDBOX_TOOL_PORT
+              value: "8091"
+          ports:
+            - containerPort: 8091
+              name: http
+          # Same hardening as the owner stack: unprivileged, no caps, no new
+          # privs, read-only rootfs + scratch tmpfs, memory capped.
+          securityContext:
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            limits:
+              memory: "512Mi"
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8091 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: scratch
+              mountPath: /tmp
+      volumes:
+        - name: scratch
+          emptyDir:
+            sizeLimit: "64Mi"
