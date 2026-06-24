@@ -4,6 +4,7 @@ import logging
 import os
 import secrets
 import time
+from datetime import UTC, datetime
 from dataclasses import dataclass, fields as _dc_fields
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -714,6 +715,7 @@ _CONSENSUS_PEER_TIMEOUT = float(os.getenv("EIREL_CONSENSUS_PEER_TIMEOUT_S", "8.0
 _COMMIT_SCORES = os.getenv("EIREL_COMMIT_SCORES", "true").strip().lower() not in ("0", "false", "no")
 _REQUIRE_COMMITMENT = os.getenv("EIREL_CONSENSUS_REQUIRE_COMMITMENT", "false").strip().lower() in ("1", "true", "yes")
 _COMMITTED_RUNS: set[str] = set()  # run_ids this process has already committed
+_ARCHIVED_RUNS: set[str] = set()   # run_ids this process has already archived
 
 # Decentralized EXECUTION mode (orthogonal to _WEIGHT_MODE):
 #   owner — invoke miners through the owner-api proxy (current behavior)
@@ -767,16 +769,39 @@ def _get_run_controller(signer):
     return _LOCAL_RUN_CONTROLLER
 
 
+def _archive_signed_scores(signer: Any, *, run_id: str, family_id: str, local_scores: dict[str, float]) -> None:
+    """Write the canonical SIGNED score report to the durable archive (once per
+    run) — the off-chain pre-image for the on-chain commitment, so an external
+    auditor can replay what this validator signed for the run. Best-effort."""
+    if run_id in _ARCHIVED_RUNS:
+        return
+    try:
+        from validation.validator.consensus.archive import ARCHIVE
+        from validation.validator.consensus.gossip import sign_scores
+        report = sign_scores(
+            signer.keypair, run_id=run_id, family_id=family_id,
+            scores=local_scores, timestamp=datetime.now(UTC).isoformat(),
+        )
+        if ARCHIVE.write(report):
+            _ARCHIVED_RUNS.add(run_id)
+            logger.info("consensus: archived signed score report for run=%s", run_id)
+    except Exception as exc:  # noqa: BLE001 — archiving is best-effort
+        logger.warning("consensus: archiving signed scores failed run=%s: %s", run_id, exc)
+
+
 def _commit_and_fetch_commitments(
-    *, subtensor: Any, wallet: Any, netuid: int, run_id: str, family_id: str,
+    *, subtensor: Any, wallet: Any, signer: Any, netuid: int, run_id: str, family_id: str,
     local_scores: dict[str, float],
 ) -> dict[str, str]:
-    """Publish this validator's score-hash commitment on-chain (once per run) and
-    return ``{hotkey: committed_payload}`` for all validators. Best-effort: any
-    chain error logs and returns whatever commitments could be read (or {})."""
+    """Publish this validator's score-hash commitment on-chain + archive the
+    signed pre-image (both once per run, same scores so they're mutually
+    consistent), and return ``{hotkey: committed_payload}`` for all validators.
+    Best-effort: any chain/disk error logs and returns whatever was read (or {})."""
     from validation.validator.consensus.commitment import (
         commit_score_hash, fetch_all_commitments,
     )
+    # Archive the signed pre-image first (survives even if the chain is down).
+    _archive_signed_scores(signer, run_id=run_id, family_id=family_id, local_scores=local_scores)
     if _COMMIT_SCORES and subtensor is not None and wallet is not None and run_id not in _COMMITTED_RUNS:
         try:
             commit_score_hash(
@@ -816,7 +841,7 @@ async def _consensus_weights_for_current_run(
     # Commit our score hash on-chain + read everyone's commitments (anti-
     # equivocation). Best-effort; never blocks consensus.
     commitments = _commit_and_fetch_commitments(
-        subtensor=subtensor, wallet=wallet, netuid=netuid,
+        subtensor=subtensor, wallet=wallet, signer=signer, netuid=netuid,
         run_id=run_id, family_id=family_id, local_scores=local_scores,
     )
     try:
@@ -2335,6 +2360,14 @@ async def run_distributed_benchmarks(
                     total_baseline_failed += 1
                 else:
                     total_failed += 1
+
+            # Persist the score store after each batch so a restart still serves
+            # the scores gathered so far (the gossip endpoint reads STORE).
+            try:
+                from validation.validator.consensus.score_store import STORE, store_path
+                STORE.persist(store_path())
+            except Exception:  # noqa: BLE001 — persistence is best-effort
+                pass
     finally:
         judge_client.close()
         # Decentralized exec: tear down the pods this validator booted for the

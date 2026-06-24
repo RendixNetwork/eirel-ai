@@ -132,5 +132,15 @@ class ScoreStore:
             self._runs = restored
 
 
+def store_path() -> str:
+    """Disk path for STORE persistence — shared by the eval loop (persist) and
+    startup (load) so a restarted validator still serves the scores it gathered.
+    """
+    explicit = os.getenv("EIREL_SCORE_STORE_PATH")
+    if explicit:
+        return explicit
+    return str(Path(os.getenv("EIREL_DATA_DIR", ".eirel")) / "score-store.json")
+
+
 # Process-local singleton the eval loop records into and the weight loop reads.
 STORE = ScoreStore()

@@ -15,7 +15,8 @@ from pydantic import BaseModel, Field
 from validation.validator.engine import run_distributed_benchmarks, run_validator_loop, run_weight_setting_loop
 from validation.validator import metrics as _metrics
 from validation.validator.consensus.gossip import sign_scores
-from validation.validator.consensus.score_store import STORE
+from validation.validator.consensus.archive import ARCHIVE
+from validation.validator.consensus.score_store import STORE, store_path
 from shared.common.bittensor_signing import load_signer
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,12 @@ logging.getLogger().setLevel(logging.INFO)
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     """Start evaluation and weight-setting background loops on startup."""
+    # Restore persisted scores so a restarted validator still serves the scores
+    # it gathered before the restart (the gossip endpoint reads STORE).
+    try:
+        STORE.load(store_path())
+    except Exception:  # noqa: BLE001 — best-effort
+        logger.warning("could not load persisted score store", exc_info=True)
     tasks: list[asyncio.Task] = []
     if _AUTO_LOOP_ENABLED:
         logger.info("validator auto-loop enabled — starting evaluation + weight-setting loops")
@@ -110,9 +117,17 @@ def _signer():
 async def consensus_scores(run_id: str, family_id: str | None = None) -> dict:
     """Serve THIS validator's per-miner score map for ``run_id``, signed by its
     hotkey. Peers fetch this to aggregate; the signature + the on-chain axon
-    identity are what let them trust it. Empty scores are returned (signed)
-    when this validator hasn't scored the run — peers simply weight it nothing.
+    identity are what let them trust it.
+
+    Once the validator has finalized + committed the run, the DURABLE archived
+    signed report is returned (a fixed signature whose hash matches the on-chain
+    commitment) — so the served record is stable and survives restarts. Before
+    that, it's signed live from the in-memory store. Empty scores are returned
+    (signed) when this validator hasn't scored the run.
     """
+    archived = ARCHIVE.read(run_id)
+    if archived is not None:
+        return archived
     fam = family_id
     if fam is None:
         fam = next((f for rid, f in STORE.runs() if rid == run_id), None)
