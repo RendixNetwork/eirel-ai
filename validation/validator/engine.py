@@ -423,7 +423,11 @@ def _load_validator_signer():
 
 
 def _signed_headers(*, signer, method: str, path: str, body: bytes) -> dict[str, str]:
-    return signer.signed_headers(method, path, sha256_hex(body))
+    # The owner-api verifies the signature over ``request.url.path`` — the path
+    # WITHOUT the query string (shared/common/security.authenticate_request). So
+    # sign the bare path; signing the query too (e.g. ``?job_id=``/``?family_id=``)
+    # yields a signature the server can't reproduce → 401.
+    return signer.signed_headers(method, path.split("?", 1)[0], sha256_hex(body))
 
 
 def _pairwise_miner_score(*, winner: str, miner_position: str) -> float:

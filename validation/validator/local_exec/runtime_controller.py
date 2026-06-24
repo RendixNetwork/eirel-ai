@@ -203,7 +203,9 @@ class LocalRunController:
 
     def _signed_get(self, path: str) -> dict[str, str]:
         # Same hotkey-signed header scheme the engine uses for owner-api reads.
-        return self._signer.signed_headers("GET", path, _sha256_hex(b""))
+        # The owner verifies the signature over ``request.url.path`` (no query),
+        # so sign the bare path — signing ``?family_id=`` too yields a 401.
+        return self._signer.signed_headers("GET", path.split("?", 1)[0], _sha256_hex(b""))
 
 
 def build_local_run_controller(signer: Any) -> LocalRunController:
