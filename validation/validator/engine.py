@@ -734,6 +734,21 @@ def _local_exec_enabled() -> bool:
     return _EXEC_MODE == "local"
 
 
+def _should_use_cached_baseline(cached_baseline: Any) -> bool:
+    """Whether to reuse the owner-supplied cached oracle baseline as the grading
+    reference (pairwise comparator + expected_claims).
+
+    In decentralized execution the grading reference must be validator-
+    INDEPENDENT — otherwise the owner could shape what counts as "correct" via
+    the baseline it attaches to the claim, a scoring lever that survives moving
+    miner execution validator-side. So under EIREL_EXEC_MODE=local we NEVER
+    trust the owner's cached baseline; each validator recomputes its own oracle
+    (the stake-weighted-median consensus tolerates per-validator oracle
+    variance). In owner mode the cache is a fine cross-cycle cost optimization.
+    """
+    return bool(cached_baseline) and not _local_exec_enabled()
+
+
 def _get_run_controller(signer):
     """Process-singleton LocalRunController, built lazily so ``owner`` mode never
     imports kubernetes or touches the cluster."""
@@ -1383,7 +1398,7 @@ async def run_distributed_benchmarks(
         # cycle's judging input identical (batch-independent scoring)
         # at flat oracle cost.
         cached_baseline = task_claim.get("cached_baseline")
-        using_cached_baseline = bool(cached_baseline)
+        using_cached_baseline = _should_use_cached_baseline(cached_baseline)
 
         # Oracle enrichment runs in parallel with miner dispatch.
         #   three_oracle items  → 3 frontier-LLM calls + 1 reconciler.
