@@ -462,18 +462,37 @@ async def lifespan(app: FastAPI):
         "total_applied_count": 0,
         "last_result": None,
     }
-    await app.state.services.refresh_runtime_node_inventory()
-    await app.state.services.reconcile_all_active_deployments()
-    refresh_task = asyncio.create_task(_runtime_capacity_refresh_loop(app))
-    remediation_task = asyncio.create_task(_runtime_remediation_loop(app))
-    sweeper_task = asyncio.create_task(_claim_expiry_sweeper_loop(app))
-    health_task = asyncio.create_task(_container_health_loop(app))
-    reaper_task = asyncio.create_task(_retired_runtime_reaper_loop(app))
-    retry_task = asyncio.create_task(_pending_capacity_retry_loop(app))
+    # In decentralized execution the OWNER no longer manages miner runtimes —
+    # validators run submissions on their own clusters. An owner-api in that
+    # mode serves registry/roster/claim/archive but must NOT run the runtime
+    # reconcile/health/reaper loops (they would demote deployments it isn't
+    # actually hosting). Gated off by default so the owner-hosted path is
+    # byte-for-byte unchanged.
+    _disable_runtime_mgmt = os.getenv(
+        "EIREL_OWNER_DISABLE_RUNTIME_RECONCILE", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
+    loop_tasks: list[asyncio.Task] = []
+    if _disable_runtime_mgmt:
+        logger.warning(
+            "EIREL_OWNER_DISABLE_RUNTIME_RECONCILE set — skipping runtime "
+            "node inventory, reconcile, and the runtime management loops "
+            "(decentralized-execution owner-api: registry/roster/claim only)"
+        )
+    else:
+        await app.state.services.refresh_runtime_node_inventory()
+        await app.state.services.reconcile_all_active_deployments()
+        loop_tasks = [
+            asyncio.create_task(_runtime_capacity_refresh_loop(app)),
+            asyncio.create_task(_runtime_remediation_loop(app)),
+            asyncio.create_task(_claim_expiry_sweeper_loop(app)),
+            asyncio.create_task(_container_health_loop(app)),
+            asyncio.create_task(_retired_runtime_reaper_loop(app)),
+            asyncio.create_task(_pending_capacity_retry_loop(app)),
+        ]
     yield
-    for task in (refresh_task, remediation_task, sweeper_task, health_task, reaper_task, retry_task):
+    for task in loop_tasks:
         task.cancel()
-    for task in (refresh_task, remediation_task, sweeper_task, health_task, reaper_task, retry_task):
+    for task in loop_tasks:
         try:
             await asyncio.wait_for(task, timeout=5.0)
         except (asyncio.CancelledError, asyncio.TimeoutError):
