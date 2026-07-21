@@ -1,0 +1,185 @@
+# -----------------------------------------------------------------------------
+# Decentralized-execution overlay for the validator stack (EIREL_EXEC_MODE=local)
+#
+# Apply ON TOP of docker-compose.validator.yml:
+#     docker compose -f docker-compose.validator.yml -f docker-compose.validator.local.yml up -d
+#
+# It adds the services a validator must run locally to execute miner
+# submissions itself instead of through the owner proxy:
+#   - redis           : budget ledger + rate-limit store for the proxy/tools
+#   - provider-proxy  : the validator's own metered LLM gateway (its own keys)
+#   - 4 tool services : web_search / url_fetch / rag / sandbox (validator-paid)
+#   - ledger-sink     : owner-api in EIREL_OWNER_API_ROLE=ledger — the local
+#                       tool-call attestation sink the tools write to and the
+#                       engine reads back (closes the attestation loop locally)
+#
+# Miner pods run in the validator's OWN k3s (KubernetesMinerRuntimeManager) and
+# reach these over host-NAT: set SERVER_A_HOST_IP and DO leave SERVER_A_HOST_IP
+# set in the runtime-manager env so the NetworkPolicy host_ip egress branch
+# allows miner→proxy/tools on host ports 18092/18085/18087/18088/18091.
+# (For an all-in-k3s topology, deploy these as pods labeled app=provider-proxy
+# etc. in the validator's system_namespace instead; the pure-pod egress branch
+# routes to them.)
+#
+# The validator GENERATES its own secrets (EIREL_TOOL_JOB_SIGNING_KEY,
+# EIREL_PROVIDER_PROXY_MASTER_TOKEN, EIREL_TOOL_LEDGER_TOKEN) and supplies its
+# own provider API keys. See .env.validator.example (local-exec section).
+# -----------------------------------------------------------------------------
+
+x-eirel-ai-local: &eirel-ai-local
+  image: ${DOCKERHUB_NAMESPACE:-rendixnetwork}/eirel-ai:${EIREL_AI_IMAGE_TAG:-latest}
+  working_dir: /app/eirel-ai
+  env_file: .env.validator
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env.validator}
+    ports:
+      - "${SERVER_A_HOST_IP:?SERVER_A_HOST_IP must be set in .env.validator}:${REDIS_HOST_PORT:-16379}:6379"
+    restart: unless-stopped
+
+  provider-proxy:
+    <<: *eirel-ai-local
+    command: ["eirel-provider-proxy"]
+    environment:
+      REDIS_URL: ${REDIS_URL}
+      EIREL_PROVIDER_PROXY_MASTER_TOKEN: ${EIREL_PROVIDER_PROXY_MASTER_TOKEN:?set EIREL_PROVIDER_PROXY_MASTER_TOKEN}
+      EIREL_PROVIDER_PROXY_ALLOW_MOCK: ${EIREL_PROVIDER_PROXY_ALLOW_MOCK:-false}
+      EIREL_RUN_BUDGET_USD: ${EIREL_RUN_BUDGET_USD:-30.0}
+      EIREL_PROVIDER_CHUTES_API_KEY: ${EIREL_PROVIDER_CHUTES_API_KEY:-}
+      EIREL_PROVIDER_CHUTES_BASE_URL: ${EIREL_PROVIDER_CHUTES_BASE_URL:-https://llm.chutes.ai/v1/chat/completions}
+    depends_on:
+      - redis
+    ports:
+      - "${SERVER_A_HOST_IP:?SERVER_A_HOST_IP must be set}:${PROVIDER_PROXY_HOST_PORT:-18092}:8092"
+
+  # owner-api in ledger-only role: the validator-local tool-call attestation
+  # sink. Tools POST rows here (OWNER_API_URL) and the engine reads them back
+  # (EIREL_LOCAL_LEDGER_URL). SQLite store — no postgres needed.
+  ledger-sink:
+    <<: *eirel-ai-local
+    command: ["owner-api"]
+    environment:
+      EIREL_OWNER_API_ROLE: "ledger"
+      DATABASE_URL: ${EIREL_LEDGER_DATABASE_URL:-sqlite+aiosqlite:////data/ledger.db}
+      EIREL_TOOL_LEDGER_TOKEN: ${EIREL_TOOL_LEDGER_TOKEN:?set EIREL_TOOL_LEDGER_TOKEN}
+      EIREL_LOCAL_LEDGER_TOKEN: ${EIREL_LOCAL_LEDGER_TOKEN:-${EIREL_TOOL_LEDGER_TOKEN}}
+    volumes:
+      - eirel-ledger-data:/data
+    ports:
+      - "${SERVER_A_HOST_IP:?SERVER_A_HOST_IP must be set}:${LEDGER_SINK_HOST_PORT:-18000}:8000"
+
+  web-search-tool-service:
+    <<: *eirel-ai-local
+    command: ["web-search-tool-service"]
+    environment:
+      EIREL_WEB_SEARCH_TOOL_BACKEND: ${EIREL_WEB_SEARCH_TOOL_BACKEND:-catalog}
+      EIREL_WEB_SEARCH_TOOL_API_TOKEN: ${EIREL_WEB_SEARCH_TOOL_API_TOKEN:-}
+      EIREL_BRAVE_SEARCH_API_KEY: ${EIREL_BRAVE_SEARCH_API_KEY:-}
+      EIREL_SERPER_API_KEY: ${EIREL_SERPER_API_KEY:-}
+      EIREL_TAVILY_API_KEY: ${EIREL_TAVILY_API_KEY:-}
+      EIREL_WEB_SEARCH_MOCK: ${EIREL_WEB_SEARCH_MOCK:-false}
+      EIREL_WEB_SEARCH_TOOL_DEFAULT_MAX_REQUESTS: ${EIREL_WEB_SEARCH_TOOL_DEFAULT_MAX_REQUESTS:-10000}
+      EIREL_TOOL_JOB_SIGNING_KEY: ${EIREL_TOOL_JOB_SIGNING_KEY:-}
+      EIREL_TOOL_LEDGER_TOKEN: ${EIREL_TOOL_LEDGER_TOKEN:-}
+      OWNER_API_URL: ${EIREL_LOCAL_LEDGER_URL:-http://ledger-sink:8000}
+      REDIS_URL: ${REDIS_URL}
+    depends_on:
+      - redis
+      - ledger-sink
+    ports:
+      - "${SERVER_A_HOST_IP:?SERVER_A_HOST_IP must be set}:${WEB_SEARCH_TOOL_SERVICE_HOST_PORT:-18085}:8085"
+
+  url-fetch-tool-service:
+    <<: *eirel-ai-local
+    command: ["url-fetch-tool-service"]
+    environment:
+      EIREL_URL_FETCH_API_TOKEN: ${EIREL_URL_FETCH_API_TOKEN:-}
+      EIREL_URL_FETCH_PORT: 8087
+      EIREL_URL_FETCH_DEFAULT_MAX_REQUESTS: ${EIREL_URL_FETCH_DEFAULT_MAX_REQUESTS:-10000}
+      EIREL_TOOL_JOB_SIGNING_KEY: ${EIREL_TOOL_JOB_SIGNING_KEY:-}
+      EIREL_TOOL_LEDGER_TOKEN: ${EIREL_TOOL_LEDGER_TOKEN:-}
+      OWNER_API_URL: ${EIREL_LOCAL_LEDGER_URL:-http://ledger-sink:8000}
+      REDIS_URL: ${REDIS_URL}
+    depends_on:
+      - redis
+      - ledger-sink
+    ports:
+      - "${SERVER_A_HOST_IP:?SERVER_A_HOST_IP must be set}:${URL_FETCH_TOOL_SERVICE_HOST_PORT:-18087}:8087"
+
+  rag-tool-service:
+    <<: *eirel-ai-local
+    command: ["rag-tool-service"]
+    environment:
+      EIREL_RAG_TOOL_API_TOKEN: ${EIREL_RAG_TOOL_API_TOKEN:-}
+      EIREL_RAG_TOOL_PORT: 8088
+      EIREL_RAG_EMBEDDING_BASE_URL: ${EIREL_RAG_EMBEDDING_BASE_URL:-https://api.openai.com/v1}
+      EIREL_RAG_EMBEDDING_API_KEY: ${EIREL_RAG_EMBEDDING_API_KEY:-${OPENAI_API_KEY:-}}
+      EIREL_RAG_EMBEDDING_MODEL: ${EIREL_RAG_EMBEDDING_MODEL:-text-embedding-3-small}
+      EIREL_TOOL_JOB_SIGNING_KEY: ${EIREL_TOOL_JOB_SIGNING_KEY:-}
+      EIREL_TOOL_LEDGER_TOKEN: ${EIREL_TOOL_LEDGER_TOKEN:-}
+      OWNER_API_URL: ${EIREL_LOCAL_LEDGER_URL:-http://ledger-sink:8000}
+      REDIS_URL: ${REDIS_URL}
+    depends_on:
+      - redis
+      - ledger-sink
+    ports:
+      - "${SERVER_A_HOST_IP:?SERVER_A_HOST_IP must be set}:${RAG_TOOL_SERVICE_HOST_PORT:-18088}:8088"
+
+  sandbox-tool-service:
+    <<: *eirel-ai-local
+    command: ["sandbox-tool-service"]
+    # Same hardening as the owner stack: unprivileged, no caps, no new privs,
+    # read-only fs + scratch tmpfs, memory/pids capped.
+    user: "65534:65534"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    environment:
+      EIREL_SANDBOX_TOOL_API_TOKEN: ${EIREL_SANDBOX_TOOL_API_TOKEN:-}
+      EIREL_SANDBOX_TOOL_PORT: 8091
+      EIREL_TOOL_JOB_SIGNING_KEY: ${EIREL_TOOL_JOB_SIGNING_KEY:-}
+      EIREL_TOOL_LEDGER_TOKEN: ${EIREL_TOOL_LEDGER_TOKEN:-}
+      OWNER_API_URL: ${EIREL_LOCAL_LEDGER_URL:-http://ledger-sink:8000}
+      REDIS_URL: ${REDIS_URL}
+    mem_limit: 512m
+    pids_limit: 100
+    depends_on:
+      - redis
+      - ledger-sink
+    ports:
+      - "${SERVER_A_HOST_IP:?SERVER_A_HOST_IP must be set}:${SANDBOX_TOOL_SERVICE_HOST_PORT:-18091}:8091"
+
+  # Merge local-exec env into the base validator-engine service.
+  validator-engine:
+    environment:
+      EIREL_EXEC_MODE: "local"
+      EIREL_OWNER_HOTKEY: ${EIREL_OWNER_HOTKEY:?pin the owner ss58 for roster verification}
+      EIREL_TOOL_JOB_SIGNING_KEY: ${EIREL_TOOL_JOB_SIGNING_KEY:?set EIREL_TOOL_JOB_SIGNING_KEY}
+      EIREL_LOCAL_PROVIDER_PROXY_URL: ${EIREL_LOCAL_PROVIDER_PROXY_URL:-http://provider-proxy:8092}
+      EIREL_LOCAL_PROVIDER_PROXY_TOKEN: ${EIREL_PROVIDER_PROXY_MASTER_TOKEN:-}
+      EIREL_LOCAL_LEDGER_URL: ${EIREL_LOCAL_LEDGER_URL:-http://ledger-sink:8000}
+      EIREL_LOCAL_LEDGER_TOKEN: ${EIREL_LOCAL_LEDGER_TOKEN:-${EIREL_TOOL_LEDGER_TOKEN:-}}
+      # k3s the validator runs miners in (host-NAT egress to the stack above).
+      EIREL_VALIDATOR_KUBECONFIG_PATH: ${EIREL_VALIDATOR_KUBECONFIG_PATH:-}
+      EIREL_VALIDATOR_RUNTIME_NAMESPACE: ${EIREL_VALIDATOR_RUNTIME_NAMESPACE:-eirel-miners}
+      EIREL_VALIDATOR_RUNTIME_SYSTEM_NAMESPACE: ${EIREL_VALIDATOR_RUNTIME_SYSTEM_NAMESPACE:-eirel-system}
+      EIREL_VALIDATOR_RUNTIME_IMAGE: ${EIREL_VALIDATOR_RUNTIME_IMAGE:-eirel-miner-runtime:latest}
+      EIREL_VALIDATOR_RUNTIME_SERVICE_DOMAIN: ${EIREL_VALIDATOR_RUNTIME_SERVICE_DOMAIN:-svc.cluster.local}
+    depends_on:
+      provider-proxy:
+        condition: service_started
+      ledger-sink:
+        condition: service_started
+
+volumes:
+  eirel-ledger-data:

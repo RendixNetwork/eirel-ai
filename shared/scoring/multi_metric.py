@@ -42,7 +42,6 @@ _CATEGORY_TO_TASK_TYPE: dict[str, str] = {
     "rag_required": "rag_required",
     "multi_turn_agentic_memory": "memory_required",
     "compute_or_orchestrate": "sandbox_required",
-    "abstention_probe": "no_tool",
 }
 
 

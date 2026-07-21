@@ -1,0 +1,93 @@
+# ClusterIP services for the validator-local stack. Names match the DNS the
+# runtime manager injects into miner pods (EIREL_PROVIDER_PROXY_URL,
+# EIREL_*_TOOL_URL) and the ledger OWNER_API_URL.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: eirel-system
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: provider-proxy
+  namespace: eirel-system
+spec:
+  selector:
+    app: provider-proxy
+  ports:
+    - name: http
+      port: 8092
+      targetPort: 8092
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-sink
+  namespace: eirel-system
+spec:
+  selector:
+    app: ledger-sink
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-search-tool-service
+  namespace: eirel-system
+spec:
+  selector:
+    app: web-search-tool-service
+  ports:
+    - name: http
+      port: 8085
+      targetPort: 8085
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: url-fetch-tool-service
+  namespace: eirel-system
+spec:
+  selector:
+    app: url-fetch-tool-service
+  ports:
+    - name: http
+      port: 8087
+      targetPort: 8087
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-tool-service
+  namespace: eirel-system
+spec:
+  selector:
+    app: rag-tool-service
+  ports:
+    - name: http
+      port: 8088
+      targetPort: 8088
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sandbox-tool-service
+  namespace: eirel-system
+spec:
+  selector:
+    app: sandbox-tool-service
+  ports:
+    - name: http
+      port: 8091
+      targetPort: 8091

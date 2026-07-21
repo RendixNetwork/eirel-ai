@@ -9,15 +9,13 @@ synthesizes 3 oracle answers into:
     supporting-vendor list per claim.
   * ``minority_claims`` — facts only 1 oracle supports (dropped from
     ``expected_claims`` but kept for telemetry).
-  * ``must_not_claim_extras`` — atomic claims any oracle explicitly
-    contradicts; ADDITIVE to the template-time floor.
   * ``oracle_status`` — ``consensus`` | ``majority`` | ``disputed``.
   * ``disagreement_note`` — one-line summary.
 
 Failure path: malformed JSON, LLM error, or fewer than 2 successful
 oracles → ``ReconciledOracle(oracle_status="disputed",
-expected_claims=[], must_not_claim=template_floor)``. Items still go
-to judging; ``disputed`` outcomes contribute 0.5.
+expected_claims=[])``. Items still go to judging; ``disputed``
+outcomes contribute 0.5.
 """
 
 from __future__ import annotations
@@ -55,15 +53,13 @@ class ReconciledOracle:
     """Output of the reconciler — consumed by ``_judge_miner``.
 
     ``expected_claims`` is the set the judge scores satisfaction
-    against (consensus + majority claims combined). ``must_not_claim``
-    is the union of template floor + reconciler extras. Telemetry
+    against (consensus + majority claims combined). Telemetry
     fields (``consensus_claims`` / ``majority_claims`` /
     ``minority_claims`` / ``vendor_status``) are persisted on the
     TaskMinerResult row for per-vendor agreement-rate analysis.
     """
 
     expected_claims: list[str] = field(default_factory=list)
-    must_not_claim: list[str] = field(default_factory=list)
     oracle_status: OracleConsensusStatus = "disputed"
     disagreement_note: str | None = None
     consensus_claims: list[str] = field(default_factory=list)
@@ -98,21 +94,17 @@ class ReconciledOracle:
         cls,
         *,
         answer: str,
-        must_not_claim_floor: Iterable[str] = (),
     ) -> "ReconciledOracle":
         """Build a ``ReconciledOracle`` for ``oracle_source=deterministic``
         items. The pool's built-in grader (live_endpoint, sandbox_python,
         span F1, regex) is the truth; no oracle/reconciler call needed.
 
         ``answer`` is the pool's pre-baked gold; the judge consumes it
-        as the single member of ``expected_claims``. ``must_not_claim``
-        carries only the template floor (no reconciler extras possible
-        without an LLM call).
+        as the single member of ``expected_claims``.
         """
         cleaned_answer = (answer or "").strip()
         return cls(
             expected_claims=[cleaned_answer] if cleaned_answer else [],
-            must_not_claim=_dedupe_preserving_order(must_not_claim_floor),
             oracle_status="deterministic",
             consensus_claims=[cleaned_answer] if cleaned_answer else [],
             disagreement_note=None,
@@ -135,9 +127,6 @@ For each unique claim across the answers, classify:
     (list of vendor names).
   * minority_claims — atomic claim only 1 oracle supports. Objects \
     with ``claim`` and ``supporting_oracle`` (single vendor).
-  * must_not_claim_extras — atomic claims any oracle EXPLICITLY \
-    contradicts another's. Plain strings, phrased as the false claim \
-    (NOT the correction).
 
 Then set ``oracle_status``:
   * "consensus" — every claim has ALL-oracle support (every claim is \
@@ -158,7 +147,7 @@ _RECONCILER_RESPONSE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "required": [
         "consensus_claims", "majority_claims", "minority_claims",
-        "must_not_claim_extras", "oracle_status",
+        "oracle_status",
     ],
     "properties": {
         "consensus_claims": {
@@ -189,9 +178,6 @@ _RECONCILER_RESPONSE_SCHEMA: dict[str, Any] = {
                     "supporting_oracle": {"type": "string"},
                 },
             },
-        },
-        "must_not_claim_extras": {
-            "type": "array", "items": {"type": "string"},
         },
         "oracle_status": {
             "type": "string",
@@ -225,15 +211,8 @@ class Reconciler:
         *,
         prompt: str,
         groundings: list[OracleGrounding],
-        must_not_claim_floor: Iterable[str] = (),
     ) -> ReconciledOracle:
-        """Reconcile a list of oracle groundings into ``expected_claims``.
-
-        ``must_not_claim_floor`` carries any template-time forbidden
-        claims; the final ``must_not_claim`` is their union with the
-        reconciler-derived extras.
-        """
-        floor_list = _dedupe_preserving_order(must_not_claim_floor)
+        """Reconcile a list of oracle groundings into ``expected_claims``."""
         ok = successful_groundings(groundings)
         statuses = vendor_status_map(groundings)
         # Capture each vendor's citations regardless of whether they
@@ -265,10 +244,9 @@ class Reconciler:
 
         if len(ok) < 2:
             # 0-1 oracle survived: not enough signal for plurality
-            # voting. Fail-safe → disputed with template floor only.
+            # voting. Fail-safe → disputed.
             return ReconciledOracle(
                 expected_claims=[],
-                must_not_claim=floor_list,
                 oracle_status="disputed",
                 disagreement_note=(
                     f"only {len(ok)}/{len(groundings)} oracles "
@@ -294,7 +272,6 @@ class Reconciler:
             )
             return ReconciledOracle(
                 expected_claims=[],
-                must_not_claim=floor_list,
                 oracle_status="disputed",
                 disagreement_note=f"reconciler_error: {exc}",
                 vendor_status=statuses,
@@ -312,7 +289,6 @@ class Reconciler:
             )
             return ReconciledOracle(
                 expected_claims=[],
-                must_not_claim=floor_list,
                 oracle_status="disputed",
                 disagreement_note=f"reconciler_malformed_json: {exc}",
                 vendor_status=statuses,
@@ -326,7 +302,6 @@ class Reconciler:
         consensus = _string_list(parsed.get("consensus_claims"))
         majority = _claim_list(parsed.get("majority_claims"), "supporting_oracles")
         minority = _claim_list(parsed.get("minority_claims"), "supporting_oracle")
-        extras = _string_list(parsed.get("must_not_claim_extras"))
         status = parsed.get("oracle_status")
         if status not in ("consensus", "majority", "disputed"):
             _logger.warning(
@@ -349,13 +324,8 @@ class Reconciler:
                 expected_claims.append(text)
         expected_claims = _dedupe_preserving_order(expected_claims)
 
-        # ``must_not_claim`` = union(template_floor, reconciler_extras),
-        # deduplicated preserving floor order so floor stays first.
-        must_not_claim = _dedupe_preserving_order(list(floor_list) + extras)
-
         return ReconciledOracle(
             expected_claims=expected_claims,
-            must_not_claim=must_not_claim,
             oracle_status=status,
             disagreement_note=note,
             consensus_claims=consensus,

@@ -66,7 +66,11 @@ def eval_feedback_enabled() -> bool:
 
 
 class ToolCallLogWriteRequest(BaseModel):
-    job_id: str = Field(min_length=1, max_length=64)
+    # 128 (not 64): the local-exec cost tag is
+    # ``task-eval={task_id};deployment={deployment_id}`` — a real task_id plus a
+    # 36-char deployment UUID runs ~80-98 chars, so a 64 cap 422s every
+    # validator-local tool-call write and silently empties tool attestation.
+    job_id: str = Field(min_length=1, max_length=128)
     tool_name: str = Field(min_length=1, max_length=64)
     args_hash: str = Field(default="", max_length=64)
     args_json: dict[str, Any] = Field(default_factory=dict)
@@ -148,7 +152,9 @@ async def write_tool_call(
 )
 async def read_job_ledger(
     request: Request,
-    job_id: str = Query(min_length=1, max_length=64),
+    # 128 to match ToolCallLogWriteRequest.job_id — the local-exec cost tag
+    # (task-eval={task_id};deployment={deployment_id}) overruns a 64 cap.
+    job_id: str = Query(min_length=1, max_length=128),
     validator_hotkey: str = Depends(validator_dependency),
 ) -> JobLedgerResponse:
     del validator_hotkey  # auth-only — registered active validators may read

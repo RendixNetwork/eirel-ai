@@ -41,7 +41,6 @@ def test_judge_eval_posts_full_payload_for_single_turn():
             "answers": ["The answer is 4."],
         },
         expected_answer="4",
-        must_not_claim=["five", "six"],
         oracle_source="three_oracle",
     )
     assert captured["url"] == "http://mock/v1/judge/eval"
@@ -49,7 +48,7 @@ def test_judge_eval_posts_full_payload_for_single_turn():
     assert body["bundle"]["question"] == "What is 2+2?"
     assert body["bundle"]["answers"] == ["The answer is 4."]
     assert body["expected_answer"] == "4"
-    assert body["must_not_claim"] == ["five", "six"]
+    assert "must_not_claim" not in body
     assert body["oracle_source"] == "three_oracle"
     assert result["outcome"] == "correct"
 
@@ -98,7 +97,6 @@ def test_judge_eval_composite_posts_to_composite_endpoint():
                 "outcome_score": 1.0,
                 "tool_attestation_factor": 1.0,
                 "efficiency_factor": 1.0,
-                "hallucination_knockout": 1.0,
                 "cost_attestation_knockout": 1.0,
                 "knockout_reason": None,
             },
@@ -108,7 +106,6 @@ def test_judge_eval_composite_posts_to_composite_endpoint():
     result = client.judge_eval_composite(
         outcome="correct",
         candidate_response="ok",
-        must_not_claim=[],
         required_tool="web_search",
         ledger_tools=["web_search"],
         latency_ms=200,

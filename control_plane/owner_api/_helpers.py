@@ -187,10 +187,10 @@ def _strip_sensitive_task_metadata(
 
     The validator-claim path passes ``strip_expected_output=False`` —
     validators run inside the operator's stack and need
-    ``expected_output.answer`` / ``must_not_claim`` to compute the
-    multi-metric per-task score. Miners never see ``expected_output``
-    regardless; that strip happens upstream when the task is dispatched
-    to the miner pod.
+    ``expected_output`` (e.g. ``required_tool``) plus the oracle-derived
+    ``expected_claims`` to compute the multi-metric per-task score.
+    Miners never see ``expected_output`` regardless; that strip happens
+    upstream when the task is dispatched to the miner pod.
     """
     task_metadata = dict(task_dict.get("metadata") or {})
     for key in _SENSITIVE_TASK_METADATA_KEYS:

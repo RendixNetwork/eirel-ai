@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, exists, func, select
 from sqlalchemy.orm import Session
 
 from eirel.groups import LAUNCH_FAMILIES, ensure_family_id
@@ -137,8 +137,8 @@ def _effective_verdict(verdict: str | None, final_task_score: float | None) -> s
 
     Rule: a task is in its pass bucket (matches / partially_matches /
     not_applicable) only if the composite gates (tool_attestation,
-    hallucination_knockout, grounded_gate, safety_gate, cost_attestation,
-    safety_attestation) didn't zero it. When ``final_task_score == 0``
+    grounded_gate, safety_gate, cost_attestation, safety_attestation)
+    didn't zero it. When ``final_task_score == 0``
     and the verdict was a pass type, the row becomes ``gate_knockout``
     so the displayed bucket counts and ``mean_agreement`` reflect the
     same reality as the canonical score.
@@ -348,9 +348,22 @@ def fetch_overview(session: Session, *, services: Any) -> OverviewResponse:
     #   received → pending_capacity → building → deployed_for_eval → retired
     #   build_failed is a terminal error branch.
     _QUEUED = ("received", "pending_capacity", "building")
-    _EVALUATING = ("deployed_for_eval",)
     queued = sum(int(sub_counts.get(s, 0)) for s in _QUEUED)
-    evaluating = sum(int(sub_counts.get(s, 0)) for s in _EVALUATING)
+    # "Evaluating" = deployed-for-eval submissions that aren't yet on the
+    # leaderboard. A submission keeps the sticky ``deployed_for_eval`` status
+    # even after it's been scored (and after the capacity manager parks its
+    # pod in standby), so the raw status count double-counts ranked miners.
+    # Exclude any submission that already has a DeploymentScoreRecord — those
+    # belong on the leaderboard, not the evaluating tally.
+    evaluating = int(session.scalar(
+        select(func.count(ManagedMinerSubmission.id))
+        .where(ManagedMinerSubmission.status == "deployed_for_eval")
+        .where(
+            ~exists().where(
+                DeploymentScoreRecord.submission_id == ManagedMinerSubmission.id
+            )
+        )
+    ) or 0)
     retired = int(sub_counts.get("retired", 0))
     build_failed = int(sub_counts.get("build_failed", 0))
     completed = retired + build_failed

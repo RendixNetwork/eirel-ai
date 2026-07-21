@@ -9,9 +9,9 @@ Per-task agreement maps the verdict to a scalar in [0, 1]:
     error              → not counted in the denominator
 
 Gate-aware bucketing: a task whose multi-metric composite was zeroed
-by a gate (tool_attestation / hallucination_knockout / grounded_gate /
-safety_gate / cost_attestation / safety_attestation) is reclassified
-OUT of its pass bucket and into ``gate_knockout``. The ``mean_agreement``
+by a gate (tool_attestation / grounded_gate / safety_gate /
+cost_attestation / safety_attestation) is reclassified OUT of its
+pass bucket and into ``gate_knockout``. The ``mean_agreement``
 treats those rows as contributing 0 to the numerator — so the displayed
 verdict counts and the agreement mean reflect the same reality as the
 canonical multi-metric score.

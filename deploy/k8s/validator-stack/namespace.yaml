@@ -1,0 +1,21 @@
+# Namespaces for a validator running decentralized execution (EIREL_EXEC_MODE=local).
+#
+# The miner NetworkPolicy (infra/miner_runtime/_k8s_helpers.py, pure-pod branch)
+# matches the provider-proxy/tool pods via namespaceSelector {name: <system_ns>}
+# + podSelector {app: ...}. The `name` LABEL on the namespace is what that
+# selector matches — it must be present (a namespace's metadata.name is not a
+# label), so set it explicitly here. Keep these in sync with the runtime
+# manager's EIREL_VALIDATOR_RUNTIME_SYSTEM_NAMESPACE / _NAMESPACE.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: eirel-system
+  labels:
+    name: eirel-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: eirel-miners
+  labels:
+    name: eirel-miners

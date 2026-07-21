@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 from shared.common.manifest import SubmissionManifest
 from shared.common.models import ManagedDeployment, ManagedMinerSubmission, ServingDeployment
-from shared.common.job_token import generate_job_token
+from shared.common.job_attribution import build_cost_tag, job_request_headers
 from eirel.schemas import AgentInvocationRequest, AgentInvocationResponse
 from control_plane.owner_api.dependencies import (
     ensure_candidate_runtime_available,
@@ -67,17 +67,14 @@ _TOOL_JOB_SIGNING_KEY = os.getenv("EIREL_TOOL_JOB_SIGNING_KEY", "")
 def _build_cost_tag(*, deployment_id: str, payload: dict[str, Any]) -> str:
     """Stable per-task tag used as the provider-proxy job_id.
 
-    Validator-issued requests carry ``turn_id`` (slim 0.3.0 contract);
-    consumer-chat-api requests do too. Falls back to ``task_id``
-    (legacy 0.2.x) for older callers, then to deployment_id for any
-    request that has neither (e.g. orchestrator-internal probes —
-    those keep the deployment-sticky semantics they had before).
+    Thin payload-based wrapper over :func:`shared.common.job_attribution.build_cost_tag`
+    so owner-api and the decentralized-exec validator derive the identical tag.
     """
-    turn_id = payload.get("turn_id") or payload.get("task_id") or ""
-    turn_id = str(turn_id).strip()
-    if turn_id:
-        return f"task-eval={turn_id};deployment={deployment_id}"
-    return f"miner-{deployment_id}"
+    return build_cost_tag(
+        deployment_id,
+        turn_id=str(payload.get("turn_id") or ""),
+        task_id=str(payload.get("task_id") or ""),
+    )
 
 
 async def _fetch_proxy_cost(job_id: str) -> dict[str, Any] | None:
@@ -528,16 +525,13 @@ async def _proxy_stream_lines_to_pod(
     non-``done`` events pass through byte-for-byte to the caller.
     """
     url = f"{pod_endpoint.rstrip('/')}/v1/agent/infer/stream"
-    headers: dict[str, str] = {}
-    if cost_tag:
-        headers["X-Eirel-Job-Id"] = cost_tag
-        # Per-job tool credential bound to this exact job tag. The miner
-        # forwards it to the tool services; it cannot authenticate as any
-        # other miner's job because it never holds the signing key.
-        if _TOOL_JOB_SIGNING_KEY:
-            headers["X-Eirel-Job-Token"] = generate_job_token(
-                _TOOL_JOB_SIGNING_KEY, cost_tag,
-            )
+    # Per-job id + tool credential bound to this exact job tag. The miner
+    # forwards the token to the tool services; it cannot authenticate as any
+    # other miner's job because it never holds the signing key. Same helper the
+    # decentralized-exec validator uses, so the tag/token are byte-identical.
+    headers: dict[str, str] = job_request_headers(
+        cost_tag=cost_tag, signing_key=_TOOL_JOB_SIGNING_KEY,
+    )
     pending_done: dict[str, Any] | None = None
     trace_buffer: list[dict[str, Any]] = []
     timeout = (

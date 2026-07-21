@@ -7,8 +7,7 @@ lived elsewhere:
     for items tagged ``oracle_source: three_oracle``. Each validator
     independently produces its own ground truth.
   * **Reconciler** (Chutes-hosted ``zai-org/GLM-5.1-TEE``) — synthesizes
-    the 3 oracle answers into ``expected_claims`` + ``must_not_claim``
-    extras for the judge.
+    the 3 oracle answers into ``expected_claims`` for the judge.
 
 This module is the single source of truth for the env vars these
 dependencies consume. Importing from here keeps the providers / oracle

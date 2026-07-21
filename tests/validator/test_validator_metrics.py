@@ -87,7 +87,6 @@ def test_record_composite_score_clamps_to_unit_range():
 def test_record_composite_knockout_per_factor():
     factors = (
         "tool_attestation",
-        "hallucination_knockout",
         "cost_attestation_knockout",
         "outcome_zero",
     )

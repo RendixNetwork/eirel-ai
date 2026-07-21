@@ -294,6 +294,19 @@ def _build_k8s_service(*, name: str, port: int) -> dict[str, Any]:
     }
 
 
+# Tool services a miner pod may call directly (their URLs are injected into the
+# pod env). In the pure-pod egress branch these need explicit allow rules
+# alongside the provider-proxy — otherwise miners can reach the LLM gateway but
+# not web_search/url_fetch/rag/sandbox, silently breaking retrieval tasks. The
+# host_ip branch already NATs these via host ports.
+_TOOL_SERVICE_EGRESS: tuple[tuple[str, int], ...] = (
+    ("web-search-tool-service", 8085),
+    ("url-fetch-tool-service", 8087),
+    ("rag-tool-service", 8088),
+    ("sandbox-tool-service", 8091),
+)
+
+
 def _build_network_policy(
     *,
     name: str,
@@ -317,13 +330,16 @@ def _build_network_policy(
     ]
     egress_rules: list[dict[str, Any]] = []
     if host_ip:
+        # Host-NAT ports the validator/owner binds the stack to:
+        # 18092 provider-proxy, 18085 web_search, 18087 url_fetch,
+        # 18088 rag, 18091 sandbox (matches the *_HOST_PORT compose bindings).
         egress_rules.append({
             "to": [{"ipBlock": {"cidr": f"{host_ip}/32"}}],
             "ports": [
                 {"port": 18092, "protocol": "TCP"},
                 {"port": 18085, "protocol": "TCP"},
-                {"port": 18086, "protocol": "TCP"},
                 {"port": 18087, "protocol": "TCP"},
+                {"port": 18088, "protocol": "TCP"},
                 {"port": 18091, "protocol": "TCP"},
             ],
         })
@@ -341,6 +357,22 @@ def _build_network_policy(
             ],
             "ports": [{"port": 8092}],
         })
+        # Direct egress to each tool service (in-cluster, same namespace). One
+        # rule per tool so each is reachable only on its own port.
+        for tool_app, tool_port in _TOOL_SERVICE_EGRESS:
+            egress_rules.append({
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {"name": system_namespace},
+                        },
+                        "podSelector": {
+                            "matchLabels": {"app": tool_app},
+                        },
+                    },
+                ],
+                "ports": [{"port": tool_port}],
+            })
     egress_rules.append({
         "to": [
             {

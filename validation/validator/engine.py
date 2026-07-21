@@ -4,6 +4,7 @@ import logging
 import os
 import secrets
 import time
+from datetime import UTC, datetime
 from dataclasses import dataclass, fields as _dc_fields
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -13,6 +14,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 from shared.common.bittensor_signing import load_signer
+from shared.common.job_attribution import build_cost_tag, job_request_headers
 from shared.common.security import sha256_hex
 from eirel.groups import ensure_active_family_id
 from shared.core.evaluation_models import MinerBenchmarkTarget
@@ -87,9 +89,9 @@ def _reconciled_to_payload(reconciled: "ReconciledOracle") -> dict[str, Any]:
 
     Embedded under ``_reconciled`` in the submitted ``baseline_response``
     so a later pool cycle reconstructs the *exact* reconciled oracle —
-    identical expected_claims/must_not_claim/vendor data — making the
-    cached judging input byte-identical to the first compute (the
-    invariant that keeps scoring batch-independent).
+    identical expected_claims/vendor data — making the cached judging
+    input byte-identical to the first compute (the invariant that keeps
+    scoring batch-independent).
     """
     return {f.name: getattr(reconciled, f.name) for f in _dc_fields(reconciled)}
 
@@ -215,15 +217,12 @@ async def _enrich_task_oracle(
     """
     expected_output = getattr(task_obj, "expected_output", None) or {}
     answer = str(expected_output.get("answer") or "").strip()
-    must_not_claim_floor = list(expected_output.get("must_not_claim") or [])
     oracle_source = getattr(task_obj, "oracle_source", None)
 
     if oracle_source != "three_oracle":
         # Deterministic path. Optionally fetch a single-vendor LLM
         # reference for the pairwise judge.
-        base = ReconciledOracle.from_deterministic(
-            answer=answer, must_not_claim_floor=must_not_claim_floor,
-        )
+        base = ReconciledOracle.from_deterministic(answer=answer)
         if fanout is None or pairwise_vendor not in fanout.vendors:
             return base
         context = OracleContext(
@@ -245,7 +244,6 @@ async def _enrich_task_oracle(
         # build a new instance because ReconciledOracle is frozen.
         return ReconciledOracle(
             expected_claims=base.expected_claims,
-            must_not_claim=base.must_not_claim,
             oracle_status="deterministic",
             disagreement_note=base.disagreement_note,
             consensus_claims=base.consensus_claims,
@@ -264,12 +262,11 @@ async def _enrich_task_oracle(
     if fanout is None or reconciler is None:
         logger.warning(
             "three_oracle task %s but oracle layer not configured; "
-            "falling back to disputed with template floor",
+            "falling back to disputed",
             getattr(task_obj, "task_id", "?"),
         )
         return ReconciledOracle(
             expected_claims=[],
-            must_not_claim=must_not_claim_floor,
             oracle_status="disputed",
             disagreement_note="oracle_layer_not_configured",
         )
@@ -286,12 +283,11 @@ async def _enrich_task_oracle(
     return await reconciler.reconcile(
         prompt=context.prompt,
         groundings=groundings,
-        must_not_claim_floor=must_not_claim_floor,
     )
 
 
 async def _fetch_ledger_tools(
-    job_id: str, *, owner_url: str, signer,
+    job_id: str, *, owner_url: str, signer, extra_headers: dict[str, str] | None = None,
 ) -> list[str]:
     """Fetch tool names invoked under ``job_id`` from the orchestrator
     ledger. Returns the deduped list in arrival order.
@@ -299,22 +295,22 @@ async def _fetch_ledger_tools(
     Authenticates with the validator's hotkey signature — the owner-api
     gates ``/v1/internal/eval/job_ledger`` on ``validator_dependency``,
     so any registered active validator can read the ledger for any job
-    they're scoring. Missing job_id → empty list. Network errors also
-    return [] (fail-safe: composite's tool_attestation factor will be 0
+    they're scoring. In decentralized-exec mode the caller passes
+    ``extra_headers`` (a bearer token) and ``owner_url`` of the validator's
+    OWN local ledger sink instead. Missing job_id → empty list. Network errors
+    also return [] (fail-safe: composite's tool_attestation factor will be 0
     for required_tool tasks if the ledger is unreachable).
     """
     if not job_id:
         return []
     path = f"/v1/internal/eval/job_ledger?job_id={job_id}"
     url = f"{owner_url}{path}"
+    headers = extra_headers if extra_headers is not None else _signed_headers(
+        signer=signer, method="GET", path=path, body=b"",
+    )
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(
-                url,
-                headers=_signed_headers(
-                    signer=signer, method="GET", path=path, body=b"",
-                ),
-            )
+            resp = await client.get(url, headers=headers)
         if resp.status_code != 200:
             logger.warning(
                 "ledger fetch returned %d for job_id=%s: %s",
@@ -335,6 +331,30 @@ async def _fetch_ledger_tools(
             seen.add(name)
             tool_names.append(name)
     return tool_names
+
+
+async def _fetch_local_proxy_cost(job_id: str) -> dict[str, Any]:
+    """Decentralized-exec cost lookup against THIS validator's own provider-proxy
+    (mirrors owner-api's ``_fetch_proxy_cost``). In local mode the owner no longer
+    injects ``proxy_cost_usd`` into the stream, so the validator reads its own
+    proxy ledger. Fail-soft: any error → zero cost (cost is a low-weight factor)."""
+    if not job_id:
+        return {"llm_cost_usd": 0.0, "tool_cost_usd": 0.0, "absent": True}
+    url = f"{_LOCAL_PROVIDER_PROXY_URL}/v1/jobs/{job_id}/cost"
+    headers = (
+        {"Authorization": f"Bearer {_LOCAL_PROVIDER_PROXY_TOKEN}"}
+        if _LOCAL_PROVIDER_PROXY_TOKEN else {}
+    )
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 404:
+                return {"llm_cost_usd": 0.0, "tool_cost_usd": 0.0, "absent": True}
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("local proxy_cost lookup failed for job=%s: %s", job_id, exc)
+        return {"llm_cost_usd": 0.0, "tool_cost_usd": 0.0, "absent": True}
 
 
 def _hydrate_agent_inputs(task_payload: dict[str, Any]) -> dict[str, Any]:
@@ -403,7 +423,11 @@ def _load_validator_signer():
 
 
 def _signed_headers(*, signer, method: str, path: str, body: bytes) -> dict[str, str]:
-    return signer.signed_headers(method, path, sha256_hex(body))
+    # The owner-api verifies the signature over ``request.url.path`` — the path
+    # WITHOUT the query string (shared/common/security.authenticate_request). So
+    # sign the bare path; signing the query too (e.g. ``?job_id=``/``?family_id=``)
+    # yields a signature the server can't reproduce → 401.
+    return signer.signed_headers(method, path.split("?", 1)[0], sha256_hex(body))
 
 
 def _pairwise_miner_score(*, winner: str, miner_position: str) -> float:
@@ -675,6 +699,177 @@ _WEIGHT_SET_INTERVAL_BLOCKS = int(os.getenv("EIREL_WEIGHT_SET_INTERVAL_BLOCKS", 
 _WEIGHT_SET_INTERVAL_SECONDS = _WEIGHT_SET_INTERVAL_BLOCKS * 12
 _MIN_STAKE_TO_SET_WEIGHTS = int(os.getenv("EIREL_MIN_STAKE_TO_SET_WEIGHTS", "5000"))
 
+# Decentralized weight-setting mode (the migration switch):
+#   owner         — copy the owner-api /v1/weights pick (current behavior)
+#   shadow        — ALSO compute the consensus winner from gossiped validator
+#                   scores and LOG the divergence, but still set the owner pick
+#                   (zero-risk Phase-1 measurement of inter-validator agreement)
+#   decentralized — set the stake-weighted-median consensus winner; the owner
+#                   endpoint is out of the weight path entirely
+_WEIGHT_MODE = os.getenv("EIREL_WEIGHT_MODE", "owner").strip().lower()
+_CONSENSUS_MIN_STAKE = float(os.getenv("EIREL_CONSENSUS_MIN_STAKE", "1000"))
+_CONSENSUS_MARGIN = float(os.getenv("EIREL_CONSENSUS_DOMINANCE_MARGIN", "0.05"))
+_CONSENSUS_QUORUM = float(os.getenv("EIREL_CONSENSUS_QUORUM_FRACTION", "0.5"))
+_CONSENSUS_PEER_TIMEOUT = float(os.getenv("EIREL_CONSENSUS_PEER_TIMEOUT_S", "8.0"))
+# Anti-equivocation: commit H(score map) on-chain per run (default on in
+# shadow/decentralized — builds the auditable trail), and optionally REJECT
+# peers whose gossiped scores don't match their on-chain commitment. Enforcement
+# defaults off so it can be flipped on once validators are committing (same
+# rollout philosophy as owner→shadow→decentralized).
+_COMMIT_SCORES = os.getenv("EIREL_COMMIT_SCORES", "true").strip().lower() not in ("0", "false", "no")
+_REQUIRE_COMMITMENT = os.getenv("EIREL_CONSENSUS_REQUIRE_COMMITMENT", "false").strip().lower() in ("1", "true", "yes")
+_COMMITTED_RUNS: set[str] = set()  # run_ids this process has already committed
+_ARCHIVED_RUNS: set[str] = set()   # run_ids this process has already archived
+
+# Decentralized EXECUTION mode (orthogonal to _WEIGHT_MODE):
+#   owner — invoke miners through the owner-api proxy (current behavior)
+#   local — deploy + run miners on THIS validator's own cluster, measuring
+#           response/latency/cost/tool-use first-hand (no owner in the data path)
+_EXEC_MODE = os.getenv("EIREL_EXEC_MODE", "owner").strip().lower()
+# Validator's own job-token signing key (it both mints the per-job token at
+# invocation and verifies it in its own provider-proxy/tool services).
+_TOOL_JOB_SIGNING_KEY = os.getenv("EIREL_TOOL_JOB_SIGNING_KEY", "")
+_LOCAL_LEDGER_URL = os.getenv("EIREL_LOCAL_LEDGER_URL", "").rstrip("/")
+_LOCAL_LEDGER_TOKEN = (os.getenv("EIREL_LOCAL_LEDGER_TOKEN") or _TOOL_JOB_SIGNING_KEY or "")
+_LOCAL_PROVIDER_PROXY_URL = os.getenv("EIREL_LOCAL_PROVIDER_PROXY_URL", "http://provider-proxy:8092").rstrip("/")
+_LOCAL_PROVIDER_PROXY_TOKEN = os.getenv("EIREL_LOCAL_PROVIDER_PROXY_TOKEN", "")
+
+_LOCAL_RUN_CONTROLLER = None
+
+# Running shadow-mode divergence (consensus winner vs owner pick) across runs —
+# the quantitative gate for flipping EIREL_WEIGHT_MODE to decentralized. Shared
+# singleton: the weight loop records + persists, the /v1/consensus/divergence
+# endpoint signs + serves the same tracker.
+from validation.validator.consensus.divergence import (
+    TRACKER as _SHADOW_DIVERGENCE,
+    divergence_path as _divergence_path,
+)
+
+
+def _local_exec_enabled() -> bool:
+    return _EXEC_MODE == "local"
+
+
+def _should_use_cached_baseline(cached_baseline: Any) -> bool:
+    """Whether to reuse the owner-supplied cached oracle baseline as the grading
+    reference (pairwise comparator + expected_claims).
+
+    In decentralized execution the grading reference must be validator-
+    INDEPENDENT — otherwise the owner could shape what counts as "correct" via
+    the baseline it attaches to the claim, a scoring lever that survives moving
+    miner execution validator-side. So under EIREL_EXEC_MODE=local we NEVER
+    trust the owner's cached baseline; each validator recomputes its own oracle
+    (the stake-weighted-median consensus tolerates per-validator oracle
+    variance). In owner mode the cache is a fine cross-cycle cost optimization.
+    """
+    return bool(cached_baseline) and not _local_exec_enabled()
+
+
+def _get_run_controller(signer):
+    """Process-singleton LocalRunController, built lazily so ``owner`` mode never
+    imports kubernetes or touches the cluster."""
+    global _LOCAL_RUN_CONTROLLER
+    if _LOCAL_RUN_CONTROLLER is None:
+        from validation.validator.local_exec.runtime_controller import build_local_run_controller
+        _LOCAL_RUN_CONTROLLER = build_local_run_controller(signer)
+    return _LOCAL_RUN_CONTROLLER
+
+
+def _archive_signed_scores(signer: Any, *, run_id: str, family_id: str, local_scores: dict[str, float]) -> None:
+    """Write the canonical SIGNED score report to the durable archive (once per
+    run) — the off-chain pre-image for the on-chain commitment, so an external
+    auditor can replay what this validator signed for the run. Best-effort."""
+    if run_id in _ARCHIVED_RUNS:
+        return
+    try:
+        from validation.validator.consensus.archive import ARCHIVE
+        from validation.validator.consensus.gossip import sign_scores
+        report = sign_scores(
+            signer.keypair, run_id=run_id, family_id=family_id,
+            scores=local_scores, timestamp=datetime.now(UTC).isoformat(),
+        )
+        if ARCHIVE.write(report):
+            _ARCHIVED_RUNS.add(run_id)
+            logger.info("consensus: archived signed score report for run=%s", run_id)
+    except Exception as exc:  # noqa: BLE001 — archiving is best-effort
+        logger.warning("consensus: archiving signed scores failed run=%s: %s", run_id, exc)
+
+
+def _commit_and_fetch_commitments(
+    *, subtensor: Any, wallet: Any, signer: Any, netuid: int, run_id: str, family_id: str,
+    local_scores: dict[str, float],
+) -> dict[str, str]:
+    """Publish this validator's score-hash commitment on-chain + archive the
+    signed pre-image (both once per run, same scores so they're mutually
+    consistent), and return ``{hotkey: committed_payload}`` for all validators.
+    Best-effort: any chain/disk error logs and returns whatever was read (or {})."""
+    from validation.validator.consensus.commitment import (
+        commit_score_hash, fetch_all_commitments,
+    )
+    # Archive the signed pre-image first (survives even if the chain is down).
+    _archive_signed_scores(signer, run_id=run_id, family_id=family_id, local_scores=local_scores)
+    if _COMMIT_SCORES and subtensor is not None and wallet is not None and run_id not in _COMMITTED_RUNS:
+        try:
+            commit_score_hash(
+                subtensor, wallet, netuid=netuid, run_id=run_id,
+                family_id=family_id, scores=local_scores,
+            )
+            _COMMITTED_RUNS.add(run_id)
+            logger.info("consensus: committed score hash on-chain for run=%s", run_id)
+        except Exception as exc:  # noqa: BLE001 — commit is best-effort
+            logger.warning("consensus: on-chain score commit failed run=%s: %s", run_id, exc)
+    if subtensor is None:
+        return {}
+    try:
+        return fetch_all_commitments(subtensor, netuid=netuid)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("consensus: reading commitments failed: %s", exc)
+        return {}
+
+
+async def _consensus_weights_for_current_run(
+    metagraph: Any, signer: Any, *, subtensor: Any = None, wallet: Any = None, netuid: int = 0,
+):
+    """Gather verified validator score maps over the metagraph snapshot and
+    return the stake-weighted-median consensus result, or ``None`` if this
+    validator hasn't scored a run yet. Pure read of ``metagraph`` + the local
+    score store + peer gossip; never raises into the weight loop."""
+    from validation.validator.consensus.score_store import STORE
+    from validation.validator.consensus.weights import compute_consensus
+
+    run = STORE.busiest_run()
+    if run is None:
+        return None
+    run_id, family_id = run
+    local_scores = STORE.score_map(run_id, family_id)
+    if not local_scores:
+        return None
+    # Commit our score hash on-chain + read everyone's commitments (anti-
+    # equivocation). Best-effort; never blocks consensus.
+    commitments = _commit_and_fetch_commitments(
+        subtensor=subtensor, wallet=wallet, signer=signer, netuid=netuid,
+        run_id=run_id, family_id=family_id, local_scores=local_scores,
+    )
+    try:
+        async with httpx.AsyncClient() as client:
+            return await compute_consensus(
+                metagraph=metagraph,
+                http_client=client,
+                self_hotkey=signer.hotkey,
+                run_id=run_id,
+                family_id=family_id,
+                local_scores=local_scores,
+                min_stake=_CONSENSUS_MIN_STAKE,
+                margin=_CONSENSUS_MARGIN,
+                quorum_fraction=_CONSENSUS_QUORUM,
+                per_peer_timeout=_CONSENSUS_PEER_TIMEOUT,
+                commitments=commitments,
+                require_commitment=_REQUIRE_COMMITMENT,
+            )
+    except Exception as exc:  # noqa: BLE001 — consensus failure must not skip the window
+        logger.warning("consensus: computation failed (%s)", exc)
+        return None
+
 
 async def run_weight_setting_loop() -> None:
     """Background loop: poll owner-api for weights, set on-chain every cycle.
@@ -804,6 +999,73 @@ async def run_weight_setting_loop() -> None:
                 await asyncio.sleep(_WEIGHT_SET_INTERVAL_SECONDS)
                 continue
             uid_by_hotkey = {str(hk): uid for uid, hk in enumerate(metagraph.hotkeys)}
+
+            # ── Decentralized weight-setting (shadow / decentralized modes) ───
+            # Compute the stake-weighted-median consensus winner from gossiped
+            # validator score maps over THIS metagraph snapshot. In shadow mode
+            # we only log how it diverges from the owner pick; in decentralized
+            # mode it replaces the owner pick and the owner endpoint leaves the
+            # weight path entirely.
+            if _WEIGHT_MODE in ("shadow", "decentralized"):
+                consensus = await _consensus_weights_for_current_run(
+                    metagraph, signer, subtensor=subtensor, wallet=wallet, netuid=netuid,
+                )
+                if consensus is not None:
+                    logger.info("consensus: %s", consensus.summary())
+                    owner_winner = (
+                        max(weights_by_hotkey, key=weights_by_hotkey.get)
+                        if weights_by_hotkey else None
+                    )
+                    if _WEIGHT_MODE == "shadow":
+                        # Accumulate winner-agreement across runs so the operator
+                        # has a quantitative gate for flipping to decentralized,
+                        # not just a per-cycle diverged/agreed line.
+                        _SHADOW_DIVERGENCE.record(
+                            run_id=str(consensus.run_id or ""),
+                            local_winner=consensus.winner,
+                            owner_winner=owner_winner,
+                            local_scores=consensus.consensus_scores,
+                            # Owner per-miner weights (≥2 entries → rank ρ
+                            # populates; sparse/WTA → stays n/a, no overclaim).
+                            owner_scores=weights_by_hotkey,
+                        )
+                        # Persist so the gate window is a durable history, not
+                        # reset on restart (best-effort).
+                        try:
+                            _SHADOW_DIVERGENCE.persist(_divergence_path())
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if consensus.winner != owner_winner:
+                            logger.warning(
+                                "weight-setting SHADOW DIVERGENCE: consensus=%s owner=%s "
+                                "(setting owner pick — flip EIREL_WEIGHT_MODE=decentralized "
+                                "once divergence is acceptably low)",
+                                consensus.winner, owner_winner,
+                            )
+                        logger.info("weight-setting shadow %s", _SHADOW_DIVERGENCE.summary())
+                    elif consensus.quorum_met and consensus.weights_by_hotkey:
+                        weights_by_hotkey = consensus.weights_by_hotkey
+                        current_run_id = consensus.run_id
+                    elif consensus.incumbent:
+                        # Partition / insufficient quorum: hold the on-chain
+                        # incumbent rather than fall back to the owner — a missed
+                        # round must never re-centralize the pick.
+                        weights_by_hotkey = {consensus.incumbent: 1.0}
+                        current_run_id = consensus.run_id
+                        logger.warning(
+                            "weight-setting: no consensus quorum — holding incumbent %s",
+                            consensus.incumbent,
+                        )
+                    else:
+                        weights_by_hotkey = {}  # nobody to hold → burn to UID 0
+                        logger.warning(
+                            "weight-setting: no consensus quorum and no incumbent — burning",
+                        )
+                elif _WEIGHT_MODE == "decentralized":
+                    logger.info(
+                        "weight-setting: no local scores for consensus yet — burning to UID 0",
+                    )
+                    weights_by_hotkey = {}
 
             # 3. Build UID weight vector
             uid_weights: dict[int, float] = {}
@@ -1068,16 +1330,17 @@ async def run_distributed_benchmarks(
         _PAIRWISE_BANNER_LOGGED["done"] = True
 
     # Oracle enrichment layer — runs at task-claim time, produces
-    # ``ReconciledOracle`` per task with ``expected_claims`` +
-    # ``must_not_claim`` for the EvalJudge to score against. Wired
-    # only when the validator has API keys for ≥2 oracles + Chutes
-    # reconciler; otherwise three_oracle items fall back to disputed.
+    # ``ReconciledOracle`` per task with ``expected_claims`` for the
+    # EvalJudge to score against. Wired only when the validator has API
+    # keys for ≥2 oracles + Chutes reconciler; otherwise three_oracle
+    # items fall back to disputed.
     oracle_fanout, reconciler = _build_oracle_layer()
 
     total_claimed = 0
     total_submitted = 0
     total_failed = 0
     total_baseline_failed = 0
+    _booted_run_ids: set[str] = set()  # local-exec runs deployed this invocation
     _benchmark_started_at = time.perf_counter()
     _metrics.benchmark_runs_started_total.labels(family=family_id).inc()
     _benchmark_outcome = "success"
@@ -1094,13 +1357,31 @@ async def run_distributed_benchmarks(
     )
 
     async def _invoke_one_miner(
-        miner: dict[str, Any], task_obj: Any, task_id: str,
+        miner: dict[str, Any], task_obj: Any, task_id: str, local_run=None,
     ) -> tuple[str, BenchmarkTaskRun]:
+        if _local_exec_enabled():
+            # Decentralized exec: invoke the locally-deployed pod directly and
+            # stamp the job id + per-job token so the validator's own
+            # provider-proxy/tools attribute and authorize the spend.
+            endpoint = local_run.endpoint_for(miner["hotkey"]) if local_run else None
+            if not endpoint:
+                reason = (local_run.failed.get(miner["hotkey"]) if local_run else None) or "local_runtime_unavailable"
+                return miner["hotkey"], BenchmarkTaskRun(
+                    task_id=task_id, family_id=family_id,
+                    prompt=task_obj.prompt, expected_output=task_obj.expected_output,
+                    response={}, status="failed", error=reason, metadata={},
+                )
+            deployment_id = local_run.deployment_id_for(miner["hotkey"]) or miner["hotkey"]
+            cost_tag = build_cost_tag(deployment_id, task_id=task_id)
+            auth_headers = job_request_headers(cost_tag=cost_tag, signing_key=_TOOL_JOB_SIGNING_KEY)
+        else:
+            endpoint = miner["endpoint"]
+            auth_headers = miner.get("auth_headers", {})
         miner_target = MinerBenchmarkTarget(
             hotkey=miner["hotkey"],
-            endpoint=miner["endpoint"],
+            endpoint=endpoint,
             stake=0,
-            metadata={"auth_headers": miner.get("auth_headers", {})},
+            metadata={"auth_headers": auth_headers},
         )
         try:
             run = await _invoke_task(
@@ -1123,6 +1404,25 @@ async def run_distributed_benchmarks(
         miners = task_claim.get("miners") or []
         if not miners:
             return "ok"  # nothing to evaluate
+
+        # Decentralized exec: lazily deploy (roster ∩ claimed miners) into this
+        # validator's own cluster on the first task of the run. ensure_run is
+        # memoized, so only the first task pays the boot cost. On failure we run
+        # with local_run=None → every miner scores as error (same as owner-mode
+        # never-ready), never silently falling back to the owner proxy.
+        local_run = None
+        if _local_exec_enabled():
+            _run_id_for_exec = str(task_claim.get("_run_id") or "")
+            try:
+                local_run = await _get_run_controller(signer).ensure_run(
+                    run_id=_run_id_for_exec,
+                    family_id=family_id,
+                    owner_url=owner_url,
+                    wanted_hotkeys={str(m["hotkey"]) for m in miners},
+                )
+                _booted_run_ids.add(_run_id_for_exec)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("local-exec ensure_run failed run=%s: %s", _run_id_for_exec, exc)
         task_started_at = time.perf_counter()
 
         class _TaskProxy:
@@ -1187,7 +1487,7 @@ async def run_distributed_benchmarks(
         # cycle's judging input identical (batch-independent scoring)
         # at flat oracle cost.
         cached_baseline = task_claim.get("cached_baseline")
-        using_cached_baseline = bool(cached_baseline)
+        using_cached_baseline = _should_use_cached_baseline(cached_baseline)
 
         # Oracle enrichment runs in parallel with miner dispatch.
         #   three_oracle items  → 3 frontier-LLM calls + 1 reconciler.
@@ -1214,7 +1514,7 @@ async def run_distributed_benchmarks(
             )
 
         miner_tasks = [
-            asyncio.create_task(_invoke_one_miner(m, task_obj, task_id)) for m in miners
+            asyncio.create_task(_invoke_one_miner(m, task_obj, task_id, local_run)) for m in miners
         ]
 
         try:
@@ -1267,9 +1567,6 @@ async def run_distributed_benchmarks(
                 )
                 reconciled_for_baseline = ReconciledOracle(
                     expected_claims=[],
-                    must_not_claim=list(
-                        (task_obj.expected_output or {}).get("must_not_claim") or []
-                    ),
                     oracle_status="disputed",
                     disagreement_note=f"enrichment_crashed: {enrich_exc!r}",
                 )
@@ -1400,6 +1697,15 @@ async def run_distributed_benchmarks(
             # the submit endpoint for storage.
             response_meta = (run.response or {}).get("metadata") or {}
             proxy_cost_usd = float(response_meta.get("proxy_cost_usd") or 0.0)
+            # Decentralized exec: the owner didn't inject cost into the stream —
+            # read it from THIS validator's own provider-proxy ledger, keyed on
+            # the same job tag the validator stamped at invocation.
+            _local_cost_tag = ""
+            if _local_exec_enabled():
+                _dep = (local_run.deployment_id_for(miner_hotkey) if local_run else None) or miner_hotkey
+                _local_cost_tag = build_cost_tag(_dep, task_id=task_id)
+                _local_cost = await _fetch_local_proxy_cost(_local_cost_tag)
+                proxy_cost_usd = float(_local_cost.get("llm_cost_usd") or 0.0)
             if run.status != "completed":
                 return {
                     "miner_hotkey": miner_hotkey,
@@ -1496,11 +1802,20 @@ async def run_distributed_benchmarks(
                 expected_output = (
                     getattr(task_obj, "expected_output", {}) or {}
                 )
-                expected_answer = str(expected_output.get("answer") or "").strip()
-                must_not_claim_text = (
-                    "; ".join(str(x) for x in (expected_output.get("must_not_claim") or []))
+                # All ground truth comes from the reconciled oracle —
+                # ``expected_claims`` holds oracle-generated consensus +
+                # majority claims for three_oracle tasks, or the pool's
+                # deterministic grader gold (via ``from_deterministic``)
+                # for deterministic tasks. There is no static
+                # ``expected_output.answer`` / ``must_not_claim`` plumbed
+                # into scoring any more.
+                expected_claims_text = "\n".join(
+                    reconciled_for_task.expected_claims
                 )
-                constraints = must_not_claim_text or None
+                reconciled_answer = (
+                    reconciled_for_task.expected_claims[0]
+                    if reconciled_for_task.expected_claims else ""
+                )
 
                 # Deterministic dimensions
                 miner_response_payload = run.response or {}
@@ -1523,22 +1838,27 @@ async def run_distributed_benchmarks(
                         miner_latency_seconds=miner_latency,
                         mode_budget_seconds=latency_budget,
                         proxy_cost_usd=proxy_cost_usd,
-                        cost_budget_usd=None,  # per-task cost cap not
-                                                # yet wired; latency leg
-                                                # alone is informative.
+                        # cost_budget_usd=None → the cost ramp is skipped; only
+                        # the latency leg scores. DO NOT wire a cost budget here
+                        # without normalizing under EIREL_EXEC_MODE=local: each
+                        # validator pays its own provider prices, so a raw
+                        # proxy_cost_usd/budget ratio would inject per-validator
+                        # price variance into the stake-weighted-median consensus.
+                        cost_budget_usd=None,
                     )
                     if "latency_cost" in applicable else None
                 )
 
                 # Sandbox tasks: simple deterministic exact-match for
-                # computation_correctness when the bundle ships an
-                # ``expected_output.answer``. Substring match against
-                # the candidate response keeps it forgiving for
-                # whitespace / formatting drift.
+                # computation_correctness against the reconciled gold
+                # (``expected_claims[0]`` — the deterministic grader's
+                # pre-baked answer). Substring match against the
+                # candidate response keeps it forgiving for whitespace /
+                # formatting drift.
                 computation_correctness_score: float | None = None
                 if "computation_correctness" in applicable:
-                    if expected_answer:
-                        ans_norm = expected_answer.strip().lower()
+                    if reconciled_answer:
+                        ans_norm = reconciled_answer.strip().lower()
                         cand_norm = (miner_answer or "").strip().lower()
                         computation_correctness_score = (
                             1.0 if ans_norm and ans_norm in cand_norm else 0.0
@@ -1563,13 +1883,17 @@ async def run_distributed_benchmarks(
                         "question": pairwise_prompt,
                         "answers": [miner_answer],
                     }
-                    if constraints:
-                        multi_bundle["constraints"] = constraints
                     try:
                         multi_resp = await asyncio.to_thread(
                             judge_client.judge_multi,
                             bundle=multi_bundle,
-                            expected_answer=expected_answer or None,
+                            # grounded_correctness anchors on the
+                            # oracle-generated expected_claims, not a
+                            # static answer. ``None`` only when the
+                            # oracle produced no claims (e.g. disputed),
+                            # in which case the rubric falls back to
+                            # the candidate's own citations.
+                            expected_answer=expected_claims_text or None,
                             candidate_citations=citations_list,
                             applicable_metrics=outer_dims,
                         )
@@ -1609,23 +1933,16 @@ async def run_distributed_benchmarks(
 
                 # ── EvalJudge + composite (the new ranking signal) ─────
                 # Use the cached reconciled-oracle output (expected
-                # claims + must_not_claim) as the judge's reference.
-                # For three_oracle tasks: validator-side reconciler
-                # produced the expected_claims at task-claim time; for
-                # deterministic tasks: from_deterministic wrapped the
-                # pool's pre-baked answer.
+                # claims) as the judge's reference. For three_oracle
+                # tasks: validator-side reconciler produced the
+                # expected_claims at task-claim time; for deterministic
+                # tasks: from_deterministic wrapped the pool's pre-baked
+                # answer.
                 #
                 # The composite multiplicatively combines outcome
                 # (correct/partial/wrong/...) × tool_attestation ×
-                # efficiency × hallucination_knockout ×
-                # cost_attestation_knockout. final_task_score is the
-                # composite, replacing the legacy weighted-sum.
-                expected_claims_text = "\n".join(
-                    reconciled_for_task.expected_claims
-                )
-                must_not_claim_for_judge = list(
-                    reconciled_for_task.must_not_claim
-                )
+                # efficiency × cost_attestation_knockout. final_task_score
+                # is the composite, replacing the legacy weighted-sum.
                 eval_required_tool = (
                     str(expected_output.get("required_tool") or "").strip()
                     or None
@@ -1642,10 +1959,6 @@ async def run_distributed_benchmarks(
                     "question": judge_prompt,
                     "answers": [miner_answer],
                 }
-                if must_not_claim_for_judge:
-                    eval_bundle["constraints"] = "; ".join(
-                        must_not_claim_for_judge
-                    )
 
                 eval_outcome_str: str = "wrong"
                 eval_failure_mode: str | None = None
@@ -1655,8 +1968,7 @@ async def run_distributed_benchmarks(
                     eval_resp = await asyncio.to_thread(
                         judge_client.judge_eval,
                         bundle=eval_bundle,
-                        expected_answer=expected_claims_text or expected_answer or "(no expected answer)",
-                        must_not_claim=must_not_claim_for_judge,
+                        expected_answer=expected_claims_text or "(no expected answer)",
                         required_tool=eval_required_tool,
                         oracle_source=oracle_source_for_judge,
                     )
@@ -1682,12 +1994,26 @@ async def run_distributed_benchmarks(
                 # miner can set that to another miner's tag to inherit
                 # their attested tool calls. Absent tag → empty ledger
                 # (fail closed) rather than trusting a miner value.
-                miner_job_id = str(response_meta.get("proxy_cost_tag") or "")
-                ledger_tools = await _fetch_ledger_tools(
-                    miner_job_id,
-                    owner_url=owner_url,
-                    signer=signer,
-                )
+                if _local_exec_enabled():
+                    # Local sink: key on the tag the validator itself stamped
+                    # (never a miner echo); auth with the local bearer token.
+                    miner_job_id = _local_cost_tag
+                    ledger_tools = await _fetch_ledger_tools(
+                        miner_job_id,
+                        owner_url=_LOCAL_LEDGER_URL,
+                        signer=signer,
+                        extra_headers=(
+                            {"Authorization": f"Bearer {_LOCAL_LEDGER_TOKEN}"}
+                            if _LOCAL_LEDGER_TOKEN else {}
+                        ),
+                    )
+                else:
+                    miner_job_id = str(response_meta.get("proxy_cost_tag") or "")
+                    ledger_tools = await _fetch_ledger_tools(
+                        miner_job_id,
+                        owner_url=owner_url,
+                        signer=signer,
+                    )
 
                 composite_resp: dict[str, Any] = {}
                 try:
@@ -1696,7 +2022,6 @@ async def run_distributed_benchmarks(
                         outcome=eval_outcome_str,
                         failure_mode=eval_failure_mode,
                         candidate_response=miner_answer,
-                        must_not_claim=must_not_claim_for_judge,
                         required_tool=eval_required_tool,
                         ledger_tools=ledger_tools,
                         latency_ms=int(max(0.0, miner_latency) * 1000),
@@ -1705,6 +2030,12 @@ async def run_distributed_benchmarks(
                             int(latency_budget * 1000)
                             if latency_budget else None
                         ),
+                        # cost_budget/floor=None → the eiretes composite gets
+                        # cost_usd but no threshold, so cost can't knockout
+                        # (cost is display-only). DO NOT wire either under
+                        # EIREL_EXEC_MODE=local without per-validator cost
+                        # normalization — raw dollars vary by each validator's
+                        # provider prices and would pollute the median.
                         cost_budget_usd=None,
                         cost_floor_usd=None,
                         # Outer-dimension gates: ``grounded`` ≥ 0.60,
@@ -1898,6 +2229,16 @@ async def run_distributed_benchmarks(
 
         judge_results = await asyncio.gather(*[_judge_miner(r) for r in resolved_runs])
 
+        # Retain our own per-miner scores locally so this validator can gossip
+        # and stake-weighted-median-aggregate them for DECENTRALIZED weight
+        # setting — otherwise the owner-api is the only place these scores ever
+        # land. Best-effort: never let score capture break evaluation/submission.
+        try:
+            from validation.validator.consensus.score_store import STORE
+            STORE.record(str(task_claim.get("_run_id") or ""), family_id, judge_results)
+        except Exception:  # noqa: BLE001 — capture is advisory, not load-bearing
+            pass
+
         # Verdict tally — one-line summary so an operator scrolling the
         # validator log can see "task X scored 2/3 matches" at a glance,
         # without having to query the DB.
@@ -2014,6 +2355,13 @@ async def run_distributed_benchmarks(
             if not tasks:
                 break
 
+            # Tag each task with the claim's run_id so the per-task evaluator
+            # files its local scores under the right run for consensus.
+            claimed_run_id = str(claim_data.get("run_id") or run_id or "")
+            for _t in tasks:
+                if isinstance(_t, dict):
+                    _t.setdefault("_run_id", claimed_run_id)
+
             total_claimed += len(tasks)
 
             results = await asyncio.gather(
@@ -2027,8 +2375,25 @@ async def run_distributed_benchmarks(
                     total_baseline_failed += 1
                 else:
                     total_failed += 1
+
+            # Persist the score store after each batch so a restart still serves
+            # the scores gathered so far (the gossip endpoint reads STORE).
+            try:
+                from validation.validator.consensus.score_store import STORE, store_path
+                STORE.persist(store_path())
+            except Exception:  # noqa: BLE001 — persistence is best-effort
+                pass
     finally:
         judge_client.close()
+        # Decentralized exec: tear down the pods this validator booted for the
+        # run(s) it just drained, so we don't leak miner pods between cycles.
+        if _local_exec_enabled() and _booted_run_ids:
+            controller = _get_run_controller(signer)
+            for _rid in _booted_run_ids:
+                try:
+                    await controller.teardown_run(_rid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("local-exec teardown failed run=%s: %s", _rid, exc)
 
     if total_claimed > 0 and (total_failed + total_baseline_failed) == total_claimed:
         _benchmark_outcome = "failed"

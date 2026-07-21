@@ -5,9 +5,8 @@ Exercises:
     expected_claims = consensus + majority.
   * 2 successful (1 down) → reconciler still runs.
   * <2 successful → skip reconciler call, return disputed.
-  * Reconciler error → disputed with template floor preserved.
+  * Reconciler error → disputed.
   * Reconciler returns malformed JSON → disputed.
-  * Additive must_not_claim: floor + extras, deduplicated.
   * from_deterministic constructor for non-three_oracle items.
   * Telemetry fields populated (vendor_status, latency, cost).
 """
@@ -85,7 +84,6 @@ async def test_reconciler_consensus_path():
 
     assert result.oracle_status == "consensus"
     assert result.expected_claims == ["Paris is the capital of France"]
-    assert result.must_not_claim == []
     assert result.vendor_status == {"openai": "ok", "gemini": "ok", "grok": "ok"}
     assert result.reconciler_cost_usd == pytest.approx(0.0007)
 
@@ -162,43 +160,8 @@ async def test_reconciler_disputed_path():
     assert result.disagreement_note == "openai and gemini disagree on X"
 
 
-async def test_must_not_claim_is_additive():
-    """Reconciler extras + template floor are unioned, dedup preserves
-    floor order so the floor ends up first in the final list."""
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        return _ok_response({
-            "consensus_claims": ["X is the answer"],
-            "majority_claims": [],
-            "minority_claims": [],
-            "must_not_claim_extras": [
-                "claim about Y is wrong",
-                "do not assert Z",
-            ],
-            "oracle_status": "consensus",
-            "disagreement_note": None,
-        })
-
-    client = OpenAICompatibleClient(_cfg(), transport=httpx.MockTransport(handler))
-    rec = Reconciler(client=client)
-    result = await rec.reconcile(
-        prompt="What's the answer?",
-        groundings=_three_groundings(),
-        must_not_claim_floor=["never claim A", "do not assert Z"],  # 'do not assert Z' overlaps
-    )
-    await rec.aclose()
-
-    # Floor entries first (preserving order), then non-overlapping extras.
-    assert result.must_not_claim == [
-        "never claim A",
-        "do not assert Z",
-        "claim about Y is wrong",
-    ]
-
-
 async def test_reconciler_skipped_when_fewer_than_two_oracles_succeeded():
-    """1 ok + 2 errors → skip reconciler call, return disputed with
-    template floor."""
+    """1 ok + 2 errors → skip reconciler call, return disputed."""
     calls = {"n": 0}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -214,14 +177,12 @@ async def test_reconciler_skipped_when_fewer_than_two_oracles_succeeded():
             OracleGrounding(vendor="gemini", status="error", error_msg="boom"),
             OracleGrounding(vendor="grok", status="error", error_msg="boom"),
         ],
-        must_not_claim_floor=["never X"],
     )
     await rec.aclose()
 
     assert calls["n"] == 0  # reconciler call NOT made
     assert result.oracle_status == "disputed"
     assert result.expected_claims == []
-    assert result.must_not_claim == ["never X"]
     assert result.vendor_status == {"openai": "ok", "gemini": "error", "grok": "error"}
     assert "1/3 oracles" in (result.disagreement_note or "")
 
@@ -243,9 +204,9 @@ async def test_reconciler_all_oracles_failed_returns_disputed():
     assert result.expected_claims == []
 
 
-async def test_reconciler_error_falls_back_to_disputed_with_floor():
+async def test_reconciler_error_falls_back_to_disputed():
     """Provider 5xx after retries → reconciler returns disputed with
-    expected_claims=[] and must_not_claim=template_floor only."""
+    expected_claims=[]."""
 
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(503, json={"error": "always 503"})
@@ -258,13 +219,11 @@ async def test_reconciler_error_falls_back_to_disputed_with_floor():
     result = await rec.reconcile(
         prompt="...",
         groundings=_three_groundings(),
-        must_not_claim_floor=["floor item"],
     )
     await rec.aclose()
 
     assert result.oracle_status == "disputed"
     assert result.expected_claims == []
-    assert result.must_not_claim == ["floor item"]
     assert "reconciler_error" in (result.disagreement_note or "")
 
 
@@ -280,12 +239,11 @@ async def test_reconciler_malformed_json_falls_back_to_disputed():
     result = await rec.reconcile(
         prompt="...",
         groundings=_three_groundings(),
-        must_not_claim_floor=["floor"],
     )
     await rec.aclose()
 
     assert result.oracle_status == "disputed"
-    assert result.must_not_claim == ["floor"]
+    assert result.expected_claims == []
     assert "malformed_json" in (result.disagreement_note or "")
 
 
@@ -310,13 +268,9 @@ async def test_reconciler_invalid_status_downgrades_to_disputed():
 
 async def test_from_deterministic_factory():
     """Pool kinds with built-in graders skip the reconciler entirely."""
-    rec = ReconciledOracle.from_deterministic(
-        answer="Paris",
-        must_not_claim_floor=["never claim London"],
-    )
+    rec = ReconciledOracle.from_deterministic(answer="Paris")
     assert rec.oracle_status == "deterministic"
     assert rec.expected_claims == ["Paris"]
-    assert rec.must_not_claim == ["never claim London"]
     assert rec.consensus_claims == ["Paris"]
     assert rec.vendor_status == {}
 
